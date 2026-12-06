@@ -4476,7 +4476,8 @@ def publish_flow(payload):
         # 發佈一律開「草稿」PR(B1,2026-12-06 模擬走查,#1067)。merge-flow 合併任何
         # 「非草稿 + CI 全綠」的 PR(prompt_merge),不分是誰開的 —— 先前這裡開的是一般 PR,
         # BPMN codegen 43 秒就綠,沒有任何人看過就會上線。草稿要管理者轉 ready 或直接合併才會動。
-        # (Jenkins 不建草稿:ci/angular、ci/rust、pr-merge 在轉 ready 之後才跑;GitHub Actions 照跑。)
+        # 草稿照樣跑 CI(2026-12-06 實測:Jenkins 掃描對草稿 #1068 排了建置,GitHub Actions 也跑),
+        # 管理者看得到綠燈 / 紅燈再決定;只是 merge-flow 不合草稿。
         #
         # 同一條流程再發佈:分支名固定,每次從當下 main 重新 clone、--force 推上去 —— 一條流程一張 PR,
         # 內容永遠是「main + 最新畫布」。那張 PR 若還開著,它已經存在,`gh pr create` 會失敗。所以先查,
