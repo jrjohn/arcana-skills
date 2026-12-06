@@ -85,3 +85,8 @@ jobs:
       # 問不到就回報沒測到(disposition=escalate),不跑 runner。
       - name: pr_branch_recover_selftest.py
         run: python3 pr_branch_recover_selftest.py
+
+      # 設計器「發佈」一律開草稿 PR(2026-12-06 B1,#1067):merge-flow 合併任何非草稿的綠 PR,
+      # 一般 PR 等於沒人看就上線。也驗再發佈時先把已 ready 的 PR 轉回草稿才推;內建拿掉 --draft 的對照組。
+      - name: publish_draft_selftest.py
+        run: python3 publish_draft_selftest.py

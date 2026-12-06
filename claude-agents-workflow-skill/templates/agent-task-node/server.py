@@ -4368,11 +4368,11 @@ def _parse_bpmn(bpmn_xml):
 def publish_flow(payload):
     """Deterministic gated-publish (NO AI). Validates the flow, generates the
     data-index proto, scaffolds the three platform-repo files, and opens a
-    GATED PR on arcana-ai-bpm — never merges, never deploys. CI (kogito build)
-    + human / merge-flow gate the actual deploy.
+    **DRAFT** PR on arcana-ai-bpm — never merges, never deploys. Nothing goes
+    live until a manager merges it (merge-flow only merges non-draft PRs).
 
     payload: { processId, bpmnXml, dmnXml?, dmnFileName?, dry_run? }
-    returns: { prUrl, branch } | { proto, files, processId } (dry_run) | { error }
+    returns: { prUrl, branch, draft, prReused? } | { proto, files, processId } (dry_run) | { error }
 
     拋轉計算: a flow whose businessRuleTask invokes a generated companion DMN passes
     it as dmnXml/dmnFileName; it lands in the SAME gated PR (both or neither), since
@@ -4469,14 +4469,53 @@ def publish_flow(payload):
             if "nothing to commit" in (cm.stdout + cm.stderr):
                 return {"error": "no changes to publish for %s" % process_id}
             return {"error": "commit failed: %s" % (cm.stderr or cm.stdout)[-500:]}
+        env = dict(os.environ)
+        if token:
+            env["GH_TOKEN"] = token
+
+        # 發佈一律開「草稿」PR(B1,2026-12-06 模擬走查,#1067)。merge-flow 合併任何
+        # 「非草稿 + CI 全綠」的 PR(prompt_merge),不分是誰開的 —— 先前這裡開的是一般 PR,
+        # BPMN codegen 43 秒就綠,沒有任何人看過就會上線。草稿要管理者轉 ready 或直接合併才會動。
+        # (Jenkins 不建草稿:ci/angular、ci/rust、pr-merge 在轉 ready 之後才跑;GitHub Actions 照跑。)
+        #
+        # 同一條流程再發佈:分支名固定,每次從當下 main 重新 clone、--force 推上去 —— 一條流程一張 PR,
+        # 內容永遠是「main + 最新畫布」。那張 PR 若還開著,它已經存在,`gh pr create` 會失敗。所以先查,
+        # 並且**在推之前**把它轉回草稿:管理者若已按了 ready,新內容一推上去就會被 merge-flow 合掉,
+        # 而那份新內容沒有人看過。查不到、或轉不回草稿 → 不推(查不到不等於沒有)。
+        lk = subprocess.run(
+            ["gh", "pr", "list", "-R", PUBLISH_REPO, "--head", branch, "--state", "open",
+             "--json", "url,isDraft"],
+            capture_output=True, text=True, timeout=120, env=env)
+        if lk.returncode != 0:
+            return {"error": "cannot check for an open PR on %s (nothing pushed): %s"
+                    % (branch, (lk.stderr or lk.stdout)[-300:])}
+        try:
+            open_prs = json.loads(lk.stdout or "[]")
+        except ValueError:
+            open_prs = None
+        if not isinstance(open_prs, list):
+            return {"error": "gh pr list gave no list for %s (nothing pushed)" % branch}
+        existing = next((p for p in open_prs if isinstance(p, dict) and p.get("url")), None)
+        if existing and not existing.get("isDraft"):
+            un = subprocess.run(["gh", "pr", "ready", existing["url"], "--undo"],
+                                capture_output=True, text=True, timeout=120, env=env)
+            if un.returncode != 0:
+                return {"error": "open PR %s is not a draft and could not be turned back into one "
+                                 "(nothing pushed): %s" % (existing["url"], (un.stderr or un.stdout)[-300:])}
+
         ps = _git("push", "-u", "origin", branch, "--force")
         if ps.returncode != 0:
             return {"error": "push failed: %s" % (ps.stderr or ps.stdout)[-500:]}
+        if existing:
+            return {"prUrl": existing["url"], "branch": branch, "processId": process_id,
+                    "draft": True, "prReused": True}
 
         body = ("Designer-published flow `%s`.\n\n"
-                "This is a **GATED** PR — opened by the AI-BPM designer, NOT a "
-                "self-deploy. CI (kogito build) + human / merge-flow gate the "
-                "actual deploy. Do not auto-merge without the green gate.\n\n"
+                "This is a **DRAFT** PR opened by the AI-BPM designer — NOT a self-deploy. "
+                "Nothing goes live until a manager reviews and merges it (merge-flow only "
+                "merges non-draft PRs). Publishing the same flow again updates this PR and "
+                "turns it back into a draft.\n"
+                "草稿 PR:管理者審過並合併後才會上線;同一條流程再發佈會更新這張 PR 並轉回草稿。\n\n"
                 "Files:\n- `bpmn/%s.bpmn2`\n"
                 "- `kogito-bpmn/src/main/resources/boo/arcana/%s.bpmn2`\n"
                 "- `data-index-protobufs/%s.proto`\n"
@@ -4493,11 +4532,8 @@ def publish_flow(payload):
                      "  (拋轉計算 companion DMN — the flow's businessRuleTask binds it "
                      "by namespace/model, so it ships in this same PR)\n"
                      % (dmn_file_name, dmn_file_name))
-        env = dict(os.environ)
-        if token:
-            env["GH_TOKEN"] = token
         pr = subprocess.run(
-            ["gh", "pr", "create", "-R", PUBLISH_REPO,
+            ["gh", "pr", "create", "-R", PUBLISH_REPO, "--draft",
              "--base", "main", "--head", branch,
              "--title", "feat(designer): publish flow %s" % process_id,
              "--body", body],
@@ -4505,7 +4541,7 @@ def publish_flow(payload):
         if pr.returncode != 0:
             return {"error": "pr create failed: %s" % (pr.stderr or pr.stdout)[-500:]}
         pr_url = pr.stdout.strip().splitlines()[-1] if pr.stdout.strip() else ""
-        return {"prUrl": pr_url, "branch": branch, "processId": process_id}
+        return {"prUrl": pr_url, "branch": branch, "processId": process_id, "draft": True}
     except subprocess.TimeoutExpired:
         return {"error": "publish timed out"}
     except Exception as e:
