@@ -18,7 +18,8 @@ pipeline {
 
     options {
         timeout(time: 15, unit: 'MINUTES')
-        disableConcurrentBuilds()
+        // PR builds abort the older build on a new push; main/release queue (never cut a release midway).
+        disableConcurrentBuilds(abortPrevious: env.CHANGE_ID != null)
         buildDiscarder(logRotator(numToKeepStr: '10'))
     }
 
