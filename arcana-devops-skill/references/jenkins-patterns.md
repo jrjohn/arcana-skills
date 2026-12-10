@@ -38,7 +38,7 @@ pipeline {
 ```groovy
 options {
     timeout(time: 30, unit: 'MINUTES')
-    disableConcurrentBuilds()
+    disableConcurrentBuilds(abortPrevious: env.CHANGE_ID != null)  // PR: abort older build; main: queue
     buildDiscarder(logRotator(numToKeepStr: '10'))
     retry(2)
     timestamps()
