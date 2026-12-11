@@ -90,3 +90,9 @@ jobs:
       # 一般 PR 等於沒人看就上線。也驗再發佈時先把已 ready 的 PR 轉回草稿才推;內建拿掉 --draft 的對照組。
       - name: publish_draft_selftest.py
         run: python3 publish_draft_selftest.py
+
+      # 3A-1 牆(2026-12-11):AI 工作階段(claude -p、PR 自帶的 scenario-autofill / scenario-matrix)
+      # 以 claude-agent 跑、白名單環境、容器內 iptables 依 uid 擋私網 / 主堆疊、:8090 只讓 AI 打 consult、
+      # clone 網址不嵌 token。subprocess 與 iptables 換成假的、真的走那幾條路;SERVER_PY 指向舊版應該紅。
+      - name: agent_session_wall_selftest.py
+        run: python3 agent_session_wall_selftest.py
