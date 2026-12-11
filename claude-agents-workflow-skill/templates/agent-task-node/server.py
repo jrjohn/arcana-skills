@@ -6429,7 +6429,7 @@ def _stack_report(stack):
     if not stack:
         return {"used": False}
     keep = ("ok", "project", "net", "prBackend", "readApiImage", "upSecs", "memPeakMiB",
-            "memSamples", "reason", "evidenceCopied")
+            "memSamples", "reason", "evidenceCopied", "teardownOk")
     return dict({"used": True}, **{k: stack.get(k) for k in keep if k in stack})
 
 
@@ -6469,11 +6469,16 @@ def _start_disposable_stack(repo, branch, base, piid, decl):
             stop.wait(10)
 
     def teardown():
+        # 會被叫兩次:test_flow 在等 PR 的 CI 之前先拆一次,finally 再保險一次。第二次什麼都不做。
+        if stack.get("teardownOk") is not None:
+            return
         stop.set()
+        stack["teardownOk"] = False
         if os.path.exists(script):
             try:
                 d = subprocess.run(["bash", script, "down", project], capture_output=True, text=True,
                                    timeout=300, env=env)
+                stack["teardownOk"] = d.returncode == 0
                 if d.returncode != 0:
                     print("[agent-task-node] stack: teardown left something behind — "
                           + ((d.stderr or "") + (d.stdout or ""))[-300:], flush=True)
@@ -7949,7 +7954,12 @@ def test_flow(payload):
             if stack:
                 # 截圖在拋棄式 MinIO 裡,拆之前搬到主 MinIO —— 報告裡的連結指那裡。
                 stack["evidenceCopied"] = _copy_evidence_out(stack, piid)
-            # 牆內還是舊路、記憶體峰值多少 —— 峰值是到這一刻為止(teardown 在 finally)。
+            # 用完就拆,**在等 PR 的 CI 之前**。下面的 _pr_ci 最多等 PR_CI_WAIT_SECS(預設 1800 秒),
+            # 2026-12-11 實測:runner 跑完後堆疊(~1.3 GB)整整陪著等 Jenkins 排隊,什麼都沒在用。
+            # finally 那次照舊留著,當作例外路徑的保險;兩種 teardown 都是叫第二次不做事。
+            pr_teardown()
+            pr_teardown = lambda: None  # noqa: E731 — finally 讀的是這個名字的當下值
+            # 牆內還是舊路、記憶體峰值多少、拆乾淨沒有 —— 峰值量到拆掉那一刻為止。
             rep["disposableStack"] = _stack_report(stack)
             # S3b: what the in-pipeline scenario auto-fill did (or why it didn't). An escalate here
             # means a touched flow's cell could not be filled falsifiably — the scenario gate in

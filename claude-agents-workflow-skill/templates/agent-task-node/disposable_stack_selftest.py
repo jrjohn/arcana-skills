@@ -109,7 +109,8 @@ check("test_flow 用 _base_profile 判宣告,不是 _load_profile", "_disposable
 
 # ── C/D/E:把 test_flow 的外部呼叫全部換成假的,攔下 runner 的 docker 指令 ──────────────
 def harness(decl, stack_result, profile_actors="boss,alice"):
-    captured = {"runner": None, "legacy": False, "teardown": 0, "evidence": 0, "autofill_stack": "unset"}
+    captured = {"runner": None, "legacy": False, "teardown": 0, "evidence": 0, "autofill_stack": "unset",
+                "teardown_at_ci": None}
     m._base_profile = lambda repo, base: ({"test": {"disposableStack": decl}} if decl else {})
     m._pr_url_and_branch = lambda payload, recover=False: ("https://github.com/jrjohn/arcana-ai-bpm/pull/9", "feat/x")
 
@@ -139,7 +140,11 @@ def harness(decl, stack_result, profile_actors="boss,alice"):
     m._arch_qube = lambda p: {"applicable": False}
     m._sonar = lambda p: {"applicable": False}
     m._touched_flows = lambda p: []
-    m._pr_ci = lambda *a, **k: {}
+    def fake_pr_ci(*a, **k):
+        # 記下「開始等 PR 的 CI 那一刻,堆疊已經拆了幾次」。
+        captured["teardown_at_ci"] = captured["teardown"]
+        return {}
+    m._pr_ci = fake_pr_ci
     m._fold_ci = lambda rep, ci: None
     m._post_commit_status = lambda *a, **k: None
 
@@ -192,7 +197,9 @@ check("情境自動補拿到堆疊", isinstance(cap["autofill_stack"], dict) and
 check("報告帶 disposableStack(used、峰值)", rep.get("disposableStack", {}).get("used") is True
       and rep["disposableStack"].get("memPeakMiB") == 1457)
 check("截圖搬出主 MinIO 一次", cap["evidence"] == 1 and rep["disposableStack"].get("evidenceCopied") is True)
-check("堆疊在 finally 拆掉一次", cap["teardown"] == 1)
+check("堆疊只拆一次(finally 不再拆第二次)", cap["teardown"] == 1)
+check("等 PR 的 CI 之前就拆了(不陪著等 Jenkins 排隊)", cap["teardown_at_ci"] == 1)
+check("報告的峰值是拆之前量的(disposableStack 在拆之後才組)", "memPeakMiB" in rep.get("disposableStack", {}))
 check("沒有走舊路", cap["legacy"] is False)
 
 print("D 組 —— 失敗分流")
