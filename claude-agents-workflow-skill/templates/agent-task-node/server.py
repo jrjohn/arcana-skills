@@ -6365,14 +6365,17 @@ _DISPOSABLE = {
     "engine": "http://disposable-engine:8080",
     "dataIndex": "http://disposable-data-index:8080",
     "minio": "http://disposable-minio:9000",
+    # main 的 dashboard,ux-scorecard 的 A/B 對照組(預設的 http://aaf-dashboard 在牆外,量不到)。
+    "dashboard": "http://disposable-dashboard",
     "proxy": "http://egress-proxy:3128",
 }
 # 堆疊內部的名字一律不走 proxy:proxy 只放行白名單網域,內部名字經過它會被拒。
 _DISPOSABLE_NO_PROXY = ",".join((
     "localhost", "127.0.0.1", "::1",
     "disposable-api", "disposable-engine", "disposable-data-index", "disposable-minio",
+    "disposable-dashboard",
     "arcana-cloud-rust", "kogito-bpmn", "data-index", "minio", "openldap", "kogito-pg", "kafka",
-    "task-worker", "egress-proxy"))
+    "task-worker", "dashboard", "egress-proxy"))
 # 拋棄式 MinIO 的帳密是堆疊自己的預設值(compose 檔寫死),不是祕密 —— 堆疊跑完就拆。
 _DISPOSABLE_MINIO_CRED = ("minioadmin", "minioadmin")
 
@@ -6418,6 +6421,9 @@ def _disposable_runner_env(stack):
         ("MINIO_URL", _DISPOSABLE["minio"]),
         ("MINIO_USER", _DISPOSABLE_MINIO_CRED[0]),
         ("MINIO_PASS", _DISPOSABLE_MINIO_CRED[1]),
+        # ux-scorecard 是 A/B:同一輪量 PR 預覽站與「部署中的 main」。對照組要在牆內、看同一份資料,
+        # 否則整排量不到,被算成退步(2026-12-11 驗證那一輪 19 格)。
+        ("UXS_REFERENCE_BASE", _DISPOSABLE["dashboard"]),
         # git / npm / gh / claude 都認這組;大小寫兩種都給,各工具讀的不一樣。
         ("HTTP_PROXY", px), ("HTTPS_PROXY", px), ("http_proxy", px), ("https_proxy", px),
         ("NO_PROXY", _DISPOSABLE_NO_PROXY), ("no_proxy", _DISPOSABLE_NO_PROXY),

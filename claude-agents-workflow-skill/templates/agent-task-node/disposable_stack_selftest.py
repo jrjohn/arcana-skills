@@ -188,6 +188,11 @@ check("指令裡沒有任何主堆疊位址(%s)" % main_leaks(cmd), not main_lea
 check("API_TARGET = disposable-api", e.get("API_TARGET") == m._DISPOSABLE["api"])
 check("MINIO_URL = disposable-minio(截圖不直接寫主 MinIO)", e.get("MINIO_URL") == m._DISPOSABLE["minio"])
 check("ENGINE_URL = disposable-engine(起單閘的引擎端)", e.get("ENGINE_URL") == m._DISPOSABLE["engine"])
+check("UXS_REFERENCE_BASE = disposable-dashboard(ux-scorecard 的對照組在牆內)",
+      e.get("UXS_REFERENCE_BASE") == m._DISPOSABLE["dashboard"] == "http://disposable-dashboard")
+check("NO_PROXY 含每一個 disposable-* 名字(不然被送去 proxy 擋掉)",
+      all(u.split("//")[1].split(":")[0] in e.get("NO_PROXY", "").split(",")
+          for k, u in m._DISPOSABLE.items() if k != "proxy"))
 check("HTTPS_PROXY 指 egress-proxy", e.get("HTTPS_PROXY") == m._DISPOSABLE["proxy"])
 check("每個環境變數只出現一次(重複時 docker 取最後一個,容易藏住舊值)",
       len([a for i, a in enumerate(cmd) if i > 0 and cmd[i - 1] == "-e"]) ==
