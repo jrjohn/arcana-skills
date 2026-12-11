@@ -7453,6 +7453,29 @@ def _sdd_files(payload):
     return out
 
 
+def _main_gate(payload, pr_ref, branch, base):
+    """`mainGate`:這一次是 base 分支自己的 CI 來量它(aaf 的 Jenkinsfile 在 main 建置的最後一格呼叫,
+    scripts/main-ui-gate.mjs)。成立時 test_flow 只跳過三件 PR 才需要的事,runner 那一段一個字都不變 ——
+    要的就是「與進化圈同一個入口、同一個映像、同一個網路、同一個 API_TARGET、同一份 blockingReasons」:
+
+      · _pr_ci:等這個分支的 CI 落地。呼叫者**就是**那個 CI —— 它自己的
+        `continuous-integration/jenkins/branch` 在它跑完前永遠是 pending,於是白等 PR_CI_WAIT_SECS
+        (本機 3600 秒)再回 notRun。這是死結(有上限,但每次都撞滿)。
+      · _post_commit_status:把 arcana/sdlc-test 貼到 main 的 commit。呼叫者貼它自己的狀態;
+        allPass 幾乎從不為真,貼上去只會讓 main 多一個永遠紅、沒有人在讀的燈。
+      · _sonar / _arch_qube:同一個 main 建置自己就跑這兩格(Sonar 在這裡還要 5–54 分)。
+
+    只認「沒有 PR、量的就是 base 本身」:帶著 PR 網址、或分支不是 base 時一律不理這個旗標 ——
+    它不能變成 PR 跳過自己 CI 的後門。"""
+    return bool(payload.get("mainGate")) and not pr_ref and bool(branch) and branch == base
+
+
+def _main_gate_skipped(what):
+    """mainGate 跳過的 arch-qube / sonar 交給 runner 的樣子:notApplicable(不擋、看得見原因)。"""
+    return {"applicable": False, "ran": False, "fail": 0, "notRun": 0, "targets": [],
+            "reason": "mainGate:%s 由呼叫者(main 建置)自己跑,這一輪不重跑" % what}
+
+
 def test_flow(payload):
     """do_test node (P-SDLC): run the dedicated playwright runner image via the mounted docker.sock.
     T4: when a PR branch is known, the runner clones + builds it and serves a preview so e2e run
@@ -7479,6 +7502,7 @@ def test_flow(payload):
             "blockingReasons": [{"gate": "test", "field": "prBranchUnknown",
                                  "value": pr_ref.group(0)}]}, ensure_ascii=False)}
     base = _pv(payload, "base", "main") or "main"
+    main_gate = _main_gate(payload, pr_ref, branch, base)   # base 分支自己的 CI 在量它 —— 見 _main_gate
     # A PR that changes the backend gets its OWN read-API built and pointed at; otherwise the
     # deployed one stays the right target and nothing extra is paid. `teardown` runs in the
     # finally below — a leaked container would poison every later run on this network.
@@ -7597,7 +7621,7 @@ def test_flow(payload):
     # 架構稽核:在 agent 端跑(它已經在 docker run,runner 不必新增 socket),結果交給
     # runner 折進 allPass —— 判定要與其他閘出自同一個物件,否則兩邊會各說各話。
     try:
-        aq = _arch_qube(payload)
+        aq = _main_gate_skipped("Architecture Qube") if main_gate else _arch_qube(payload)
     except Exception as _aqe:                                    # noqa: BLE001
         # 例外不能靜默成「沒有這個閘」。notRun 會在 runner 端擋下來。
         aq = {"applicable": True, "ran": False, "reason": "agent-side error: %s" % _aqe,
@@ -7622,7 +7646,7 @@ def test_flow(payload):
     # SonarQube:同樣在 agent 端跑(runner 沒有 docker socket,也不該有),判定交給
     # runner 折進 allPass。讀的是絕對量測值而不是 PR 的品質閘 —— 那個閘對新 key 評 0 條。
     try:
-        sq = _sonar(payload)
+        sq = _main_gate_skipped("Sonar") if main_gate else _sonar(payload)
     except Exception as _sqe:                                    # noqa: BLE001
         sq = {"applicable": True, "ran": False, "fail": 0,
               "reason": "agent-side error: %s" % _sqe}
@@ -7651,13 +7675,17 @@ def test_flow(payload):
             rep["scenarioAutofill"] = autofill
             # The PR's own build. Folded BEFORE the commit status is posted so the one-line
             # summary we publish cannot say "green" about a branch whose build is red.
-            _fold_ci(rep, _pr_ci(repo, branch, base))
-            _post_commit_status(repo, branch, rep)
+            if main_gate:
+                rep["mainGate"] = True   # 呼叫者就是 base 的 CI:不等它自己、不貼 arcana/sdlc-test(見 _main_gate)
+            else:
+                _fold_ci(rep, _pr_ci(repo, branch, base))
+                _post_commit_status(repo, branch, rep)
             return rep
         tail = _redact_secrets(((r.stderr or "") + (r.stdout or ""))[-400:])
         bad = {"allPass": False, "total": 0, "passed": 0,
                "reason": "runner emitted no TESTREPORT (exit %s): %s" % (r.returncode, tail)}
-        _post_commit_status(repo, branch, bad)
+        if not main_gate:
+            _post_commit_status(repo, branch, bad)
         return bad
     except Exception as e:
         if isinstance(e, subprocess.TimeoutExpired):
