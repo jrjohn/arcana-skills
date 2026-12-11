@@ -3557,10 +3557,12 @@ def _wall_run(argv, extra_env=None, cwd=None, timeout=120, allow_urls=(), sim=Fa
 def _dind_preload():
     """把 AGENT_DIND_PRELOAD 列的映像(逗號分隔)從主機 dockerd 複製進 agent-dind。
 
-    AI 用過本機 registry 的映像(`localhost:5000/arcana/rust-coverage:latest`);在 agent-dind 裡
-    `localhost:5000` 是它自己,拉不到。**不**在 dind 裡開一條通往主機 registry 的路:那條路也能
-    `docker push`,而 server 自己(root、主機 dockerd)會拉同一個名字的映像來跑覆蓋率 —— AI 就能借它出牆。
-    改由 server(root)單向複製:主機上沒有就先 pull,內容跟 dind 裡相同就跳過。背景執行,不擋啟動。
+    AI 用過主機上本機建的映像(`localhost:5000/arcana/rust-coverage:latest`:arcana-cloud-rust 的
+    docker-compose.coverage.yml 建在主機 dockerd 上,不在任何 registry —— Mac 的 :5000 是 AirPlay);
+    agent-dind 是另一個映像庫,拉不到它。**不**讓 dind 跟主機共用映像庫、也不開通往主機的路:CI 跑覆蓋率
+    用的就是主機上這個名字的映像,AI 能改到它,就能借 CI 出牆。
+    改由 server(root)單向複製:主機上沒有就試著 pull(多半拉不到 → 記成「主機上沒有」,AI 照舊退回
+    `rust:1-bookworm`),內容跟 dind 裡相同就跳過。只在啟動時跑一次;背景執行,不擋啟動。
     「相同」比的是 RootFS 層(未壓縮的 diff id),不是映像 ID:Docker Desktop 用 containerd 映像庫,
     ID 是 index 的 digest;dind 用傳統映像庫,ID 是 config 的 digest —— 同一顆映像兩邊 ID 永遠不同
     (2026-12-11 實測 alpine:3.20:主機 d9e853e8…、dind ab3fe4de…)。"""
