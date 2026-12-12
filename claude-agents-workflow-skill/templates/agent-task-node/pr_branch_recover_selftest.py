@@ -41,8 +41,14 @@ def fake_gh_json(args, timeout=90):
         return {"headRefName": gh["answer"]}
     raise RuntimeError("gh: could not resolve")
 m._gh_json = fake_gh_json
+# base 的設定檔、PR 檔案清單都要打網路 —— aaf main 12-12 起宣告了 test.disposableStack,不擋的話
+# test_flow 會真的 clone PR、真的起一整套拋棄式後端(12-12 實測:這支起過 aafd-* 再拆掉)。
+m._base_profile = lambda repo, base: {}
+m._touches_backend = lambda *a, **k: False
+m._touched_flows = lambda p: []
 
 runs = []
+unexpected = []
 _real_run = subprocess.run
 def fake_run(cmd, *a, **k):
     if isinstance(cmd, list) and cmd[:2] == ["docker", "run"]:
@@ -50,7 +56,9 @@ def fake_run(cmd, *a, **k):
         return subprocess.CompletedProcess(cmd, 0, 'TESTREPORT:{"allPass": true, "total": 1, "passed": 1}\n', "")
     if isinstance(cmd, list) and cmd[:2] == ["docker", "rm"]:
         return subprocess.CompletedProcess(cmd, 0, "", "")
-    return _real_run(cmd, *a, **k)
+    # 「不打網路、不碰 docker」要真的成立:其他指令一律不放行,記下來讓最後一條檢查紅。
+    unexpected.append(cmd if isinstance(cmd, list) else [str(cmd)])
+    return subprocess.CompletedProcess(cmd, 1, "", "selftest: 不放行真的指令")
 
 def run_test(pr_url_var, answer):
     runs.clear(); gh["calls"].clear(); gh["answer"] = answer
@@ -108,6 +116,10 @@ url, br = m._pr_url_and_branch({"prUrl": SHAPE_750})
 check("recover 預設關:分支照舊是空的(得到 %r)" % br, br == "")
 check("網址照舊讀得到", url == URL)
 check("沒有去問 GitHub", not gh["calls"])
+
+print("自己不碰真的東西")
+check("整支跑下來沒有任何沒被替身擋下的真指令(找到:%s)" % ([" ".join(map(str, c[:4])) for c in unexpected[:5]] or "無"),
+      not unexpected)
 
 print("\n%s —— %d 過 / %d 不過" % ("pass" if not fail else "FAIL", ok, fail))
 sys.exit(1 if fail else 0)
