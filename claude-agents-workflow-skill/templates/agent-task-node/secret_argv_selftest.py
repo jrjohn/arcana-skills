@@ -39,7 +39,7 @@ check("server.py 沒有「-e 祕密名=值」(找到:%s)" % (found or "無"), no
 # ── 1、2. 真的走一遍 test_flow,讓 runner 逾時
 print("test_flow:runner 逾時")
 m._start_pr_backend = lambda repo, branch, base, piid, net: (None, lambda: None)
-m._scenario_autofill = lambda p: {"ran": False}
+m._scenario_autofill = lambda p, stack=None: {"ran": False}
 m._load_profile = lambda p: {"app": {}, "run": {}, "auth": {}, "nav": {}, "flow": {}}
 m._gen_testcases = lambda p: ""
 m._resolve_testcases = lambda gen, path: ("", "none")

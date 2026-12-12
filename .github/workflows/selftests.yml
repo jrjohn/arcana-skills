@@ -94,3 +94,9 @@ jobs:
       # 一般 PR 等於沒人看就上線。也驗再發佈時先把已 ready 的 PR 轉回草稿才推;內建拿掉 --draft 的對照組。
       - name: publish_draft_selftest.py
         run: python3 publish_draft_selftest.py
+
+      # 測試節點在牆內測(2026-12-11 3A-2):產品在 base ref 宣告 test.disposableStack 時,
+      # runner 只接拋棄式網路、指令裡沒有任何主堆疊位址、情境走查打開;堆疊起不來 = escalate、
+      # 不退回主堆疊;宣告只讀 base(PR 刪不掉)。內建「沒宣告走舊路」的對照組。
+      - name: disposable_stack_selftest.py
+        run: python3 disposable_stack_selftest.py
