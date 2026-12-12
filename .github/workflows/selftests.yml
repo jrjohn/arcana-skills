@@ -95,6 +95,11 @@ jobs:
       - name: publish_draft_selftest.py
         run: python3 publish_draft_selftest.py
 
+      # 3A-1 牆(2026-12-11):AI 工作階段(claude -p、PR 自帶的 scenario-autofill / scenario-matrix)
+      # 以 claude-agent 跑、白名單環境、容器內 iptables 依 uid 擋私網 / 主堆疊、:8090 只讓 AI 打 consult、
+      # clone 網址不嵌 token。subprocess 與 iptables 換成假的、真的走那幾條路;SERVER_PY 指向舊版應該紅。
+      - name: agent_session_wall_selftest.py
+        run: python3 agent_session_wall_selftest.py
       # 測試節點在牆內測(2026-12-11 3A-2):產品在 base ref 宣告 test.disposableStack 時,
       # runner 只接拋棄式網路、指令裡沒有任何主堆疊位址、情境走查打開;堆疊起不來 = escalate、
       # 不退回主堆疊;宣告只讀 base(PR 刪不掉)。內建「沒宣告走舊路」的對照組。
