@@ -49,13 +49,23 @@ m._gen_journeys = lambda p: ""
 m._gen_api_checks = lambda p: ""
 m._arch_qube = lambda p: {"applicable": False}
 m._sonar = lambda p: {"applicable": False}
+# base 的設定檔、PR 檔案清單都要打網路 —— aaf main 12-12 起宣告了 test.disposableStack,不擋的話
+# test_flow 會真的 clone PR、真的起一整套拋棄式後端(12-12 實測:這支起過 aafd-* 再拆掉)。
+m._base_profile = lambda repo, base: {}
+m._touches_backend = lambda *a, **k: False
+m._touched_flows = lambda p: []
 seen = []
+unexpected = []
 _real_run = subprocess.run
 def fake_run(cmd, *a, **k):
     if isinstance(cmd, list) and cmd[:2] == ["docker", "run"]:
         seen.append(list(cmd))
         raise subprocess.TimeoutExpired(cmd, k.get("timeout") or 2400)
-    return _real_run(cmd, *a, **k)
+    if isinstance(cmd, list) and cmd[:2] == ["docker", "rm"]:
+        return subprocess.CompletedProcess(cmd, 0, "", "")   # 逾時後的收尾;不真的刪
+    # 「不打網路、不碰 docker」要真的成立:其他指令一律不放行,記下來讓最後一條檢查紅。
+    unexpected.append(cmd if isinstance(cmd, list) else [str(cmd)])
+    return subprocess.CompletedProcess(cmd, 1, "", "selftest: 不放行真的指令")
 subprocess.run = fake_run
 payload = {"repo": "jrjohn/arcana-ai-bpm", "slug": "selftest", "_piid": "selftest",
            "prUrl": json.dumps({"prUrl": "https://github.com/jrjohn/arcana-ai-bpm/pull/1", "branch": "feat/selftest"})}
@@ -81,6 +91,10 @@ if callable(red):
     check("兩個值都被遮掉", not leaks(s))
     check("遮掉後看得出是哪一個(<名字 redacted>)", "<CLAUDE_CODE_OAUTH_TOKEN redacted>" in s and "<GH_TOKEN redacted>" in s)
     check("沒有祕密的字串原樣通過", red("plain text") == "plain text")
+
+print("自己不碰真的東西")
+check("整支跑下來沒有任何沒被替身擋下的真指令(找到:%s)" % ([" ".join(map(str, c[:4])) for c in unexpected[:5]] or "無"),
+      not unexpected)
 
 print("\n%s —— %d 過 / %d 不過" % ("pass" if not fail else "FAIL", ok, fail))
 sys.exit(1 if fail else 0)
