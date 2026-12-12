@@ -6164,7 +6164,7 @@ def _touched_flows(payload):
     return payload["_touched_flows"]
 
 
-def _scenario_autofill(payload):
+def _scenario_autofill(payload, stack=None):
     """S3b: in-pipeline auto-fill. For each touched flow with an uncovered required cell, an AI
     drafts a falsifiable scenario pair and the machine PROVES it diverges against a throwaway
     engine; proven pairs are committed to the PR. Opt-in (SCENARIO_AUTOFILL=1). It NEVER silently
@@ -6175,6 +6175,11 @@ def _scenario_autofill(payload):
     When a PR changes the flow STRUCTURE, that proof is against the old shape — S3a's static check
     on the PR's own .bpmn2 still blocks a genuinely new uncovered cell, so nothing passes unproven.
     Full correctness needs the PR's compiled engine (a maven build), deferred.
+
+    3A-2(2026-12-11):有拋棄式堆疊(`stack`)時,不再自己起一顆接主堆疊 PG / Kafka 的臨時引擎 ——
+    那顆的流程實例寫進主堆疊的 workflow DB,事件流進主堆疊的 Data Index。改用堆疊裡那顆
+    (同一個映像、自己的 PG 與 Kafka),agent 只在這段期間接上那張網路,做完就拔。
+    殘留缺口(3A-1 處理):`scenario-autofill.py` 是 PR 的檔案,在 agent 裡帶著整份環境執行。
     """
     if os.environ.get("SCENARIO_AUTOFILL") != "1":
         return {"ran": False, "reason": "disabled (SCENARIO_AUTOFILL!=1)"}
@@ -6223,6 +6228,8 @@ def _scenario_autofill(payload):
                            capture_output=True, text=True, timeout=30)
         return r.stdout.strip()
 
+    in_stack = bool(stack and stack.get("ok"))
+    joined = False
     try:
         c = subprocess.run(["git", "clone", "--depth", "1", "--branch", branch,
                             _gh_url(repo), src],
@@ -6231,6 +6238,27 @@ def _scenario_autofill(payload):
             return {"ran": False, "reason": "clone failed: " + (c.stderr or "")[-160:]}
         if not os.path.exists(os.path.join(src, "scripts/scenario-autofill.py")):
             return {"ran": False, "reason": "PR has no scenario-autofill.py (pre-S2 branch)"}
+
+        if in_stack:
+            # 用堆疊裡的引擎;agent 暫時接上那張網路才連得到(用 disposable-* 名字 ——
+            # kogito-bpmn 這類服務名在 agent 所在的主網路上也有,會解析到主堆疊)。
+            j = subprocess.run(["docker", "network", "connect", stack["net"], _agent_container()],
+                               capture_output=True, text=True, timeout=60)
+            if j.returncode != 0:
+                return {"ran": False, "reason": "agent 接不上拋棄式網路:" + (j.stderr or "")[-160:]}
+            joined = True
+            # 只給它要的那幾個鍵(_autofill_exec 牆開著時只加這些到白名單環境上)。
+            # 合併 3A-1 時抓到:這裡原本是 dict(os.environ) + update —— 牆開著也會把祕密全交出去。
+            env = {
+                "FLOW_SIM": flow_sim,
+                "SIM_ENGINE_URL": _DISPOSABLE["engine"],
+                "SIM_API_URL": stack["api"],
+                "ENGINE_URL": _DISPOSABLE["engine"],
+                "SIM_DATA_INDEX_URL": _DISPOSABLE["dataIndex"],
+                "BPMN_DIR": os.path.join(src, "kogito-bpmn/src/main/resources/boo/arcana"),
+                "CLAUDE": CLAUDE,
+            }
+            return _autofill_run(touched, src, env, branch, filled, escalate)
 
         subprocess.run(["docker", "rm", "-f", eng], capture_output=True, timeout=60)
         r = subprocess.run(
@@ -6260,25 +6288,16 @@ def _scenario_autofill(payload):
             "BPMN_DIR": os.path.join(src, "kogito-bpmn/src/main/resources/boo/arcana"),
             "CLAUDE": CLAUDE,
         }
-        for flow in touched:
-            af = _autofill_exec(src, flow, env)
-            tail = (af.stdout or "")[-400:]
-            print("[agent-task-node] autofill %s: rc=%s %s" % (flow, af.returncode, tail.replace("\n", " ")), flush=True)
-            if af.returncode == 0 and "無需自動補" not in af.stdout:
-                filled[flow] = "filled"
-            elif af.returncode != 0:
-                escalate.append(flow)
-
-        if filled:
-            def g(*a):
-                return subprocess.run(["git", "-C", src, *a], capture_output=True, text=True, timeout=120)
-            g("add", "scripts/sample-scenarios")
-            g("-c", "user.email=agent@arcana.boo", "-c", "user.name=AI-BPM Scenario Gate",
-              "commit", "-m", "test(scenario): auto-fill proven-falsifiable scenarios for " + ", ".join(filled))
-            g("push", "origin", branch)
-        return {"ran": True, "filled": sorted(filled), "escalate": sorted(escalate)}
+        return _autofill_run(touched, src, env, branch, filled, escalate)
     finally:
-        subprocess.run(["docker", "rm", "-f", eng], capture_output=True, timeout=60)
+        if joined:
+            d = subprocess.run(["docker", "network", "disconnect", "-f", stack["net"], _agent_container()],
+                               capture_output=True, text=True, timeout=60)
+            if d.returncode != 0:
+                # 拔不掉也不會留下洞:teardown 的 stack.sh down 會先把非堆疊容器拔掉再刪網路。
+                print("[agent-task-node] autofill: 拔離拋棄式網路失敗 — " + (d.stderr or "")[-160:], flush=True)
+        if not in_stack:
+            subprocess.run(["docker", "rm", "-f", eng], capture_output=True, timeout=60)
         shutil.rmtree(src, ignore_errors=True)
 
 
@@ -6292,11 +6311,35 @@ def _autofill_exec(src, flow, extra):
     它是 **PR 的檔案** —— 以前在 agent 裡以 root、帶 server 整份環境(GH_TOKEN、ARCHIVE_PG…)執行,
     它叫起來的 `claude -p` 也一樣。牆開著時改以 claude-agent、白名單環境跑,主群組 claude-sim:
     網路上只多放行 server 交給它的那幾個位址(_AUTOFILL_URL_KEYS),只在這一支執行期間。
-    ⚠ 3A-2(拋棄式堆疊)合併之前,那幾個位址仍是主堆疊的 read-API / 引擎 / Data Index ——
-    跟今天一樣,但只限這段期間、這一支;3A-2 之後自然變成拋棄式堆疊的位址。"""
+    3A-2(拋棄式堆疊)已合併:有堆疊時那幾個位址是 disposable-*;沒宣告堆疊的產品走舊路,
+    位址仍是主堆疊的 read-API / 引擎 / Data Index,只限這段期間、這一支。"""
     return _wall_run(["python3", os.path.join(src, "scripts/scenario-autofill.py"), flow],
                      extra_env=extra, cwd=src, timeout=2400,
                      allow_urls=[extra[k] for k in _AUTOFILL_URL_KEYS if extra.get(k)], sim=True)
+
+
+def _autofill_run(touched, src, env, branch, filled, escalate):
+    """逐條流程跑 PR 的 scenario-autofill.py,證明過的情境推回 PR。兩條路(拋棄式堆疊 / 舊的臨時引擎)共用。
+
+    `env` 是**要額外給它的那幾個鍵**,不是整份環境:執行走 _autofill_exec → _wall_run,牆開著時
+    只給白名單 + 這幾個鍵。傳 dict(os.environ) 進來 = 把 server 的祕密全交給 PR 的腳本。"""
+    for flow in touched:
+        af = _autofill_exec(src, flow, env)
+        tail = (af.stdout or "")[-400:]
+        print("[agent-task-node] autofill %s: rc=%s %s" % (flow, af.returncode, tail.replace("\n", " ")), flush=True)
+        if af.returncode == 0 and "無需自動補" not in af.stdout:
+            filled[flow] = "filled"
+        elif af.returncode != 0:
+            escalate.append(flow)
+
+    if filled:
+        def g(*a):
+            return subprocess.run(["git", "-C", src, *a], capture_output=True, text=True, timeout=120)
+        g("add", "scripts/sample-scenarios")
+        g("-c", "user.email=agent@arcana.boo", "-c", "user.name=AI-BPM Scenario Gate",
+          "commit", "-m", "test(scenario): auto-fill proven-falsifiable scenarios for " + ", ".join(filled))
+        g("push", "origin", branch)
+    return {"ran": True, "filled": sorted(filled), "escalate": sorted(escalate)}
 
 
 def _api_path_inventory(payload):
@@ -6721,6 +6764,52 @@ def _prune_pr_api_images():
                     "--filter", "until=%dh" % (24 * days)], capture_output=True, timeout=120)
 
 
+def _ensure_pr_api_image(src, image):
+    """PR 版 read-API 的映像:沒動到 arcana-cloud-rust/ 就沿用上一輪的,否則重建。
+    回 `(image, None)` 或 `(None, "BUILD_FAILED:<compile|unclassified>:<尾段>")`。
+
+    從 `_start_pr_backend` 抽出來(2026-12-11):拋棄式測試後端也要建同一顆,兩份會漂移。"""
+    head = (subprocess.run(["git", "rev-parse", "HEAD"], cwd=src, capture_output=True, text=True, timeout=30).stdout or "").strip()
+    need, why = _backend_build_needed(image, src, head)
+    print("[agent-task-node] pr-backend: %s" % why, flush=True)
+    if not need:
+        return image, None
+    else:
+      _prune_pr_api_images()
+      print("[agent-task-node] " + "pr-backend: building the PR's read-API (this is the point — its own code, not the deployed one)", flush=True)
+      # 逾時 1800 而不是 3000。
+      #
+      # 這一步不是獨立計時的:外層 worker 給 /task/test 的是 3300s,而內層還有
+      # runner 自己的 2400s。3000 + 2400 = 5400 > 3300 —— **只要後端真的需要重建,
+      # 那個外層逾時就不可能被滿足**,而外層先斷時我們只拿得到一句連線錯誤,
+      # 內層先斷才拿得到原因。2026-08-21 實測建置 780s(冷快取),1800 已經很寬。
+      b = subprocess.run(
+          ["docker", "build", "-f", "Dockerfile.flow", "-t", image,
+           "--label", "aaf.pr-api=1", "--label", "aaf.sha=" + head, "."],
+          cwd=os.path.join(src, "arcana-cloud-rust"), capture_output=True, text=True, timeout=1800)
+      if b.returncode != 0:
+          tail = (b.stderr or b.stdout or "")[-1200:]
+          print("[agent-task-node] " + "pr-backend: BUILD FAILED — " + tail[-400:], flush=True)
+          # **分類,不要斷言。**
+          #
+          # 原本這裡只回一個不帶資訊的 "BUILD_FAILED",而下游把它寫成
+          # 「unbuildable backend code」—— 一個從來沒有被檢查過的原因。
+          # 2026-08-21 實測:那次失敗是記憶體(agent 容器 OOMKilled=true,
+          # VM 15.6 GiB 已被佔掉約 12 GiB),而同一個 commit 在主機上
+          # `cargo check` 零錯誤、Jenkins 的 ci/rust 也是 pass。
+          #
+          # 兩者的處置完全相反:「編不過」要改程式(流程據此退回 implement
+          # 重做了一輪),「資源不足」一個字都不用改。判錯方向 = 整輪白做。
+          #
+          # cargo 的編譯錯誤會在輸出留下 `error[E1234]` 或 `error: could not compile`。
+          # 有那個字串才叫編不過;沒有就說「未分類」,並把尾巴帶上 ——
+          # 三態,和這個 repo 其他閘一樣。
+          if re.search(r"error\[E\d+\]|error: could not compile", tail):
+              return None, "BUILD_FAILED:compile:" + tail[-600:]
+          return None, "BUILD_FAILED:unclassified:" + tail[-600:]
+      return image, None
+
+
 def _start_pr_backend(repo, branch, base, piid, net):
     """Build the PR's read-API + give it a throwaway copy of the dev DB. Returns
     `(api_target, teardown)`; `(None, teardown)` when it does not apply or could not be built.
@@ -6757,45 +6846,10 @@ def _start_pr_backend(repo, branch, base, piid, net):
             print("[agent-task-node] " + "pr-backend: PR does not touch the backend — deployed API is the right target", flush=True)
             return None, teardown
 
-        head = (subprocess.run(["git", "rev-parse", "HEAD"], cwd=src, capture_output=True, text=True, timeout=30).stdout or "").strip()
-        need, why = _backend_build_needed(image, src, head)
-        print("[agent-task-node] pr-backend: %s" % why, flush=True)
-        if not need:
-            state["image"] = image
-        else:
-          _prune_pr_api_images()
-          print("[agent-task-node] " + "pr-backend: building the PR's read-API (this is the point — its own code, not the deployed one)", flush=True)
-          # 逾時 1800 而不是 3000。
-          #
-          # 這一步不是獨立計時的:外層 worker 給 /task/test 的是 3300s,而內層還有
-          # runner 自己的 2400s。3000 + 2400 = 5400 > 3300 —— **只要後端真的需要重建,
-          # 那個外層逾時就不可能被滿足**,而外層先斷時我們只拿得到一句連線錯誤,
-          # 內層先斷才拿得到原因。2026-08-21 實測建置 780s(冷快取),1800 已經很寬。
-          b = subprocess.run(
-              ["docker", "build", "-f", "Dockerfile.flow", "-t", image,
-               "--label", "aaf.pr-api=1", "--label", "aaf.sha=" + head, "."],
-              cwd=os.path.join(src, "arcana-cloud-rust"), capture_output=True, text=True, timeout=1800)
-          if b.returncode != 0:
-              tail = (b.stderr or b.stdout or "")[-1200:]
-              print("[agent-task-node] " + "pr-backend: BUILD FAILED — " + tail[-400:], flush=True)
-              # **分類,不要斷言。**
-              #
-              # 原本這裡只回一個不帶資訊的 "BUILD_FAILED",而下游把它寫成
-              # 「unbuildable backend code」—— 一個從來沒有被檢查過的原因。
-              # 2026-08-21 實測:那次失敗是記憶體(agent 容器 OOMKilled=true,
-              # VM 15.6 GiB 已被佔掉約 12 GiB),而同一個 commit 在主機上
-              # `cargo check` 零錯誤、Jenkins 的 ci/rust 也是 pass。
-              #
-              # 兩者的處置完全相反:「編不過」要改程式(流程據此退回 implement
-              # 重做了一輪),「資源不足」一個字都不用改。判錯方向 = 整輪白做。
-              #
-              # cargo 的編譯錯誤會在輸出留下 `error[E1234]` 或 `error: could not compile`。
-              # 有那個字串才叫編不過;沒有就說「未分類」,並把尾巴帶上 ——
-              # 三態,和這個 repo 其他閘一樣。
-              if re.search(r"error\[E\d+\]|error: could not compile", tail):
-                  return "BUILD_FAILED:compile:" + tail[-600:], teardown
-              return "BUILD_FAILED:unclassified:" + tail[-600:], teardown
-          state["image"] = image
+        built_image, build_fail = _ensure_pr_api_image(src, image)
+        if build_fail:
+            return build_fail, teardown
+        state["image"] = built_image
 
         # Throwaway copy of the dev DB: real data, and migrations in the PR stay contained.
         _pg_exec(f'DROP DATABASE IF EXISTS "{dbname}" WITH (FORCE)')
@@ -6889,6 +6943,243 @@ def _start_pr_backend(repo, branch, base, piid, net):
         return None, teardown
 
 
+
+
+# ── 拋棄式測試後端(3A-2,2026-12-11)────────────────────────────────────────
+#
+# 為什麼:John 2026-12-11 選 3A「拉牆」。測試節點原本讓 runner 站在本機主堆疊的網路上 —— PR 的
+# 程式碼(`npm ci` 的安裝腳本、PR 版 read-API)連得到主堆疊的 API、引擎、LDAP、MinIO;只改前端的
+# PR 直接打主堆疊的 read-API。舊的 `_start_pr_backend` 只隔離了 arcana DB,LDAP / 引擎 /
+# Data Index 仍共用,情境自動補的臨時引擎還接主堆疊的 PG 與 Kafka。
+#
+# 改成:每次測試起一整套(產品在 **base ref** 的 `.arcana/project.json` 宣告
+# `test.disposableStack`,定義也取自 base —— PR 改不了尺),放在 internal 網路,runner 只接那張
+# 網路,對外只經網域白名單 proxy。跑完就拆,記憶體峰值寫進 testReport。
+#
+# agent **不接**那張網路(情境自動補那幾分鐘除外):agent 的 :8090 沒有驗證,而 PR 的程式碼跑在
+# 那張網路上 —— 接進去等於讓 PR 叫一個帶著所有密鑰的 Claude 做事。
+
+_DISPOSABLE = {
+    "api": "http://disposable-api:8080",
+    "engine": "http://disposable-engine:8080",
+    "dataIndex": "http://disposable-data-index:8080",
+    "minio": "http://disposable-minio:9000",
+    # main 的 dashboard,ux-scorecard 的 A/B 對照組(預設的 http://aaf-dashboard 在牆外,量不到)。
+    "dashboard": "http://disposable-dashboard",
+    "proxy": "http://egress-proxy:3128",
+}
+# 堆疊內部的名字一律不走 proxy:proxy 只放行白名單網域,內部名字經過它會被拒。
+_DISPOSABLE_NO_PROXY = ",".join((
+    "localhost", "127.0.0.1", "::1",
+    "disposable-api", "disposable-engine", "disposable-data-index", "disposable-minio",
+    "disposable-dashboard",
+    "arcana-cloud-rust", "kogito-bpmn", "data-index", "minio", "openldap", "kogito-pg", "kafka",
+    "task-worker", "dashboard", "egress-proxy"))
+# 拋棄式 MinIO 的帳密是堆疊自己的預設值(compose 檔寫死),不是祕密 —— 堆疊跑完就拆。
+_DISPOSABLE_MINIO_CRED = ("minioadmin", "minioadmin")
+
+
+def _stack_project(piid):
+    """compose 專案名:`aafd-<實例前 12 碼>`。stack.sh 只認 aafd- 開頭(拆錯專案的保險)。"""
+    tag = "".join(c for c in str(piid or "").lower() if c.isalnum() or c == "-")[:12].strip("-")
+    return "aafd-" + (tag or "adhoc")
+
+
+def _disposable_decl(profile):
+    """profile 有沒有宣告拋棄式堆疊。回 `{"dir", "bpmnDir"}` 或 None(沒宣告 = 舊路,其他產品不受影響)。"""
+    d = ((profile or {}).get("test") or {}).get("disposableStack")
+    if isinstance(d, str):
+        d = {"dir": d}
+    if not isinstance(d, dict) or not str(d.get("dir") or "").strip():
+        return None
+    return {"dir": str(d["dir"]).strip().strip("/"),
+            "bpmnDir": str(d.get("bpmnDir") or "").strip().strip("/")}
+
+
+def _base_profile(repo, base):
+    """**只讀 base ref** 的 `.arcana/project.json`。
+
+    `_load_profile` 先讀 PR 的版本,對「怎麼建、怎麼跑」是對的;但「要不要關進牆內」不能讓 PR
+    自己決定 —— 一個刪掉宣告的 PR 就能把自己放出去。讀不到回 {}(= 沒宣告 = 舊路)。"""
+    try:
+        r = subprocess.run(
+            ["gh", "api", f"repos/{repo}/contents/.arcana/project.json?ref={base}", "--jq", ".content"],
+            capture_output=True, text=True, timeout=25)
+        raw = "".join((r.stdout or "").split())
+        return json.loads(base64.b64decode(raw).decode("utf-8", "replace")) if raw else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _disposable_runner_env(stack):
+    """runner 在拋棄式堆疊裡要帶的 (名稱, 值)。純函式 —— 自檢用它證明裡面沒有主堆疊的位址。"""
+    px = _DISPOSABLE["proxy"]
+    return [
+        ("API_TARGET", stack["api"]),
+        ("ENGINE_URL", _DISPOSABLE["engine"]),
+        ("MINIO_URL", _DISPOSABLE["minio"]),
+        ("MINIO_USER", _DISPOSABLE_MINIO_CRED[0]),
+        ("MINIO_PASS", _DISPOSABLE_MINIO_CRED[1]),
+        # ux-scorecard 是 A/B:同一輪量 PR 預覽站與「部署中的 main」。對照組要在牆內、看同一份資料,
+        # 否則整排量不到,被算成退步(2026-12-11 驗證那一輪 19 格)。
+        ("UXS_REFERENCE_BASE", _DISPOSABLE["dashboard"]),
+        # git / npm / gh / claude 都認這組;大小寫兩種都給,各工具讀的不一樣。
+        ("HTTP_PROXY", px), ("HTTPS_PROXY", px), ("http_proxy", px), ("https_proxy", px),
+        ("NO_PROXY", _DISPOSABLE_NO_PROXY), ("no_proxy", _DISPOSABLE_NO_PROXY),
+    ]
+
+
+def _stack_report(stack):
+    """testReport.disposableStack:PM 要分得出「在牆內測的」與「舊路」,John 要看得到記憶體峰值。"""
+    if not stack:
+        return {"used": False}
+    keep = ("ok", "project", "net", "prBackend", "readApiImage", "upSecs", "memPeakMiB",
+            "memSamples", "reason", "evidenceCopied", "teardownOk")
+    return dict({"used": True}, **{k: stack.get(k) for k in keep if k in stack})
+
+
+def _start_disposable_stack(repo, branch, base, piid, decl):
+    """起一套拋棄式後端。回 `(stack, teardown)`,stack 一定是 dict:
+
+      ok=True   帶 net / api / project / prBackend / readApiImage / upSecs
+      ok=False  帶 reason 與 kind:`compile` / `unclassified`(PR 版 read-API 建不起來,
+                照 `_pr_backend_fail_reason` 分類)或 `env`(堆疊本身起不來)
+
+    從不丟例外。宣告了卻起不來 = 擋,**不退回主堆疊** —— 退回去就是這道牆存在的理由的反面。
+    記憶體每 10 秒取樣一次,從 up 開始到 teardown 為止。"""
+    project = _stack_project(piid)
+    src = tempfile.mkdtemp(prefix="pr-stack-")
+    root = tempfile.mkdtemp(prefix="stack-def-")
+    script = os.path.join(root, decl["dir"], "stack.sh")
+    stack = {"ok": False, "project": project, "net": project + "_stack", "api": _DISPOSABLE["api"],
+             "prBackend": False, "readApiImage": None, "memPeakMiB": None, "memSamples": 0}
+    stop = threading.Event()
+    # stack.sh 是 base 的檔案(受信任),但環境變數仍然只給它要的:compose 會拿環境變數展開
+    # 檔案裡的 ${…},整份 agent 環境(含各種 token)沒有理由流進去。
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "DOCKER_HOST") if k in os.environ}
+    env["MAIN_PG_CONTAINER"] = os.environ.get("TEST_PG_CONTAINER", "aaf-kogito-pg")
+    env["MAIN_LDAP_CONTAINER"] = os.environ.get("TEST_LDAP_CONTAINER", "aaf-openldap")
+
+    def mem_loop():
+        while not stop.is_set():
+            try:
+                r = subprocess.run(["bash", script, "mem", project], capture_output=True, text=True,
+                                   timeout=60, env=env)
+                v = int((r.stdout or "0").strip() or 0)
+            except Exception:  # noqa: BLE001
+                v = 0
+            if v > 0:
+                stack["memSamples"] += 1
+                stack["memPeakMiB"] = max(stack["memPeakMiB"] or 0, v)
+            stop.wait(10)
+
+    def teardown():
+        # 會被叫兩次:test_flow 在等 PR 的 CI 之前先拆一次,finally 再保險一次。第二次什麼都不做。
+        if stack.get("teardownOk") is not None:
+            return
+        stop.set()
+        stack["teardownOk"] = False
+        if os.path.exists(script):
+            try:
+                d = subprocess.run(["bash", script, "down", project], capture_output=True, text=True,
+                                   timeout=300, env=env)
+                stack["teardownOk"] = d.returncode == 0
+                if d.returncode != 0:
+                    print("[agent-task-node] stack: teardown left something behind — "
+                          + ((d.stderr or "") + (d.stdout or ""))[-300:], flush=True)
+            except Exception as e:  # noqa: BLE001
+                print("[agent-task-node] stack: teardown failed — %s" % e, flush=True)
+        shutil.rmtree(src, ignore_errors=True)
+        shutil.rmtree(root, ignore_errors=True)
+
+    def fail(reason, kind="env"):
+        stack.update(ok=False, reason=reason, kind=kind)
+        print("[agent-task-node] stack: %s" % reason[:400], flush=True)
+        return stack, teardown
+
+    try:
+        # 3A-1:不嵌 token(認證交給 credential helper,讀 server 自己的 GH_TOKEN)。
+        c = subprocess.run(["git", "clone", "--depth", "50", "--branch", branch, _gh_url(repo), src],
+                           capture_output=True, text=True, timeout=600)
+        if c.returncode != 0:
+            return fail("拋棄式後端:clone PR 分支失敗 — " + _redact_secrets((c.stderr or "")[-200:]))
+        # 堆疊定義取自 base,不是 PR:PR 改得了 compose 檔,就改得了牆。
+        f = subprocess.run(["git", "-C", src, "fetch", "--depth", "1", "origin", base],
+                           capture_output=True, text=True, timeout=300)
+        a = subprocess.run(["git", "-C", src, "archive", "--format=tar", "FETCH_HEAD", decl["dir"]],
+                           capture_output=True, timeout=120)
+        if f.returncode != 0 or a.returncode != 0:
+            return fail("拋棄式後端:base(%s)讀不到 %s — %s" % (
+                base, decl["dir"], _redact_secrets(((f.stderr or "") + (a.stderr or b"").decode("utf-8", "replace"))[-200:])))
+        import io
+        import tarfile
+        with tarfile.open(fileobj=io.BytesIO(a.stdout)) as tf:
+            tf.extractall(root, filter="data")
+        if not os.path.exists(script):
+            return fail("拋棄式後端:base 的 %s 沒有 stack.sh" % decl["dir"])
+
+        image = None
+        if _touches_backend(src, base, repo, branch):
+            image, bad = _ensure_pr_api_image(src, f"aaf-pr-api:{piid[:12].lower() or 'adhoc'}")
+            if bad:
+                parts = bad.split(":", 2)
+                return fail(_pr_backend_fail_reason(bad), parts[1] if len(parts) > 2 else "unclassified")
+            env["READ_API_IMAGE"] = image
+        bpmn = os.path.join(src, decl["bpmnDir"]) if decl.get("bpmnDir") else ""
+        if bpmn and not os.path.isdir(bpmn):
+            return fail("拋棄式後端:宣告的 bpmnDir 在 PR 裡不存在(%s)" % decl["bpmnDir"])
+
+        t0 = time.time()
+        threading.Thread(target=mem_loop, daemon=True, name="stack-mem-" + project).start()
+        u = subprocess.run(["bash", script, "up", project] + ([bpmn] if bpmn else []),
+                           capture_output=True, text=True, timeout=900, env=env)
+        last = ((u.stdout or "").strip().splitlines() or [""])[-1]
+        if u.returncode != 0 or not last.startswith("READY "):
+            return fail("拋棄式後端沒起來(exit %s):%s" % (
+                u.returncode, ((u.stderr or "") + (u.stdout or "")).strip()[-500:]))
+        stack.update(ok=True, net=last.split()[1], prBackend=bool(image),
+                     readApiImage=image or "main 現成映像", upSecs=round(time.time() - t0))
+        print("[agent-task-node] stack: %s 就緒(%ss,read-API=%s)—— runner 只接 %s"
+              % (project, stack["upSecs"], stack["readApiImage"], stack["net"]), flush=True)
+        return stack, teardown
+    except Exception as e:  # noqa: BLE001
+        return fail("拋棄式後端:%s: %s" % (type(e).__name__, _redact_secrets(str(e))))
+
+
+def _copy_evidence_out(stack, piid):
+    """runner 把截圖寫進拋棄式 MinIO 的 `test-reports/<實例>/`;拆之前搬到主 MinIO(報告連結指那裡)。
+
+    用一個只跑 mc 的臨時容器同時接兩張網路 —— 拋棄式堆疊自己的容器從頭到尾不碰主網路,而 runner
+    此時已經結束,沒有 PR 的程式碼在跑。主 MinIO 帳密只用名字傳(`-e NAME`),不進 argv。"""
+    main_net = os.environ.get("TEST_NETWORK", "arcana-ai-agent-flow_default")
+    prefix = "arcana-attachments/test-reports/%s" % piid
+    script = (
+        'mc alias set d %s %s %s >/dev/null || exit 3; '
+        'mc ls d/%s/ >/dev/null 2>&1 || { echo NOTHING; exit 0; }; '
+        'mc alias set m "$MAIN_MINIO_URL" "${MINIO_ROOT_USER:-minioadmin}" "${MINIO_ROOT_PASSWORD:-minioadmin}" >/dev/null || exit 4; '
+        'mc mirror --overwrite --quiet d/%s m/%s >/dev/null && echo COPIED'
+        % (_DISPOSABLE["minio"], _DISPOSABLE_MINIO_CRED[0], _DISPOSABLE_MINIO_CRED[1], prefix, prefix, prefix))
+    try:
+        r = subprocess.run(
+            ["docker", "run", "--rm", "--network", stack["net"], "--network", main_net,
+             "-e", "MAIN_MINIO_URL=" + os.environ.get("TEST_MINIO_URL", "http://aaf-minio:9000"),
+             "-e", "MINIO_ROOT_USER", "-e", "MINIO_ROOT_PASSWORD",
+             "--entrypoint", "sh", os.environ.get("MINIO_IMAGE", "minio/minio"), "-c", script],
+            capture_output=True, text=True, timeout=300)
+        out = (r.stdout or "").strip()
+        if r.returncode == 0 and out.endswith(("COPIED", "NOTHING")):
+            return "nothing" if out.endswith("NOTHING") else True
+        print("[agent-task-node] stack: 截圖沒搬成(exit %s)— %s" % (r.returncode, (r.stderr or "")[-200:]), flush=True)
+        return False
+    except Exception as e:  # noqa: BLE001
+        print("[agent-task-node] stack: 截圖沒搬成 — %s" % e, flush=True)
+        return False
+
+
+def _agent_container():
+    """agent 自己的容器(給 `docker network connect` 用)。compose 沒設 hostname 時就是容器 id。"""
+    import socket
+    return os.environ.get("AGENT_CONTAINER") or socket.gethostname()
 
 
 def _runner_name(kind, piid):
@@ -8047,6 +8338,29 @@ def _sdd_files(payload):
     return out
 
 
+def _main_gate(payload, pr_ref, branch, base):
+    """`mainGate`:這一次是 base 分支自己的 CI 來量它(aaf 的 Jenkinsfile 在 main 建置的最後一格呼叫,
+    scripts/main-ui-gate.mjs)。成立時 test_flow 只跳過三件 PR 才需要的事,runner 那一段一個字都不變 ——
+    要的就是「與進化圈同一個入口、同一個映像、同一個網路、同一個 API_TARGET、同一份 blockingReasons」:
+
+      · _pr_ci:等這個分支的 CI 落地。呼叫者**就是**那個 CI —— 它自己的
+        `continuous-integration/jenkins/branch` 在它跑完前永遠是 pending,於是白等 PR_CI_WAIT_SECS
+        (本機 3600 秒)再回 notRun。這是死結(有上限,但每次都撞滿)。
+      · _post_commit_status:把 arcana/sdlc-test 貼到 main 的 commit。呼叫者貼它自己的狀態;
+        allPass 幾乎從不為真,貼上去只會讓 main 多一個永遠紅、沒有人在讀的燈。
+      · _sonar / _arch_qube:同一個 main 建置自己就跑這兩格(Sonar 在這裡還要 5–54 分)。
+
+    只認「沒有 PR、量的就是 base 本身」:帶著 PR 網址、或分支不是 base 時一律不理這個旗標 ——
+    它不能變成 PR 跳過自己 CI 的後門。"""
+    return bool(payload.get("mainGate")) and not pr_ref and bool(branch) and branch == base
+
+
+def _main_gate_skipped(what):
+    """mainGate 跳過的 arch-qube / sonar 交給 runner 的樣子:notApplicable(不擋、看得見原因)。"""
+    return {"applicable": False, "ran": False, "fail": 0, "notRun": 0, "targets": [],
+            "reason": "mainGate:%s 由呼叫者(main 建置)自己跑,這一輪不重跑" % what}
+
+
 def test_flow(payload):
     """do_test node (P-SDLC): run the dedicated playwright runner image via the mounted docker.sock.
     T4: when a PR branch is known, the runner clones + builds it and serves a preview so e2e run
@@ -8073,6 +8387,7 @@ def test_flow(payload):
             "blockingReasons": [{"gate": "test", "field": "prBranchUnknown",
                                  "value": pr_ref.group(0)}]}, ensure_ascii=False)}
     base = _pv(payload, "base", "main") or "main"
+    main_gate = _main_gate(payload, pr_ref, branch, base)   # base 分支自己的 CI 在量它 —— 見 _main_gate
     # A PR that changes the backend gets its OWN read-API built and pointed at; otherwise the
     # deployed one stays the right target and nothing extra is paid. `teardown` runs in the
     # finally below — a leaked container would poison every later run on this network.
@@ -8082,7 +8397,24 @@ def test_flow(payload):
     # Whether a PR-built backend was even APPLICABLE — a frontend-only PR that legitimately
     # skipped it must not be reported as "unverified backend".
     pr_backend_applicable = False
-    if repo and branch:
+    # 3A-2:base 宣告了拋棄式堆疊就整套關進牆內;沒宣告(其他產品)維持舊路。
+    stack = None
+    decl = _disposable_decl(_base_profile(repo, base)) if (repo and branch) else None
+    if decl:
+        stack, pr_teardown = _start_disposable_stack(repo, branch, base, piid, decl)
+        if not stack.get("ok"):
+            pr_teardown()
+            rep = {"allPass": False, "total": 0, "passed": 0, "reason": stack.get("reason", ""),
+                   "disposableStack": _stack_report(stack)}
+            if stack.get("kind") not in ("compile", "unclassified"):
+                # 堆疊本身起不來 = 環境問題,改程式修不好 → escalate,不退回 implement。
+                rep["disposition"] = "escalate"
+                rep["blockingReasons"] = [{"gate": "test", "field": "disposableStack",
+                                           "value": (stack.get("reason") or "")[:300]}]
+            return {"testReport": json.dumps(rep, ensure_ascii=False)}
+        api_target = stack["api"]
+        pr_backend_used = pr_backend_applicable = bool(stack.get("prBackend"))
+    elif repo and branch:
         built, pr_teardown = _start_pr_backend(repo, branch, base, piid, net)
         if isinstance(built, str) and built.startswith("UNHEALTHY:"):
             pr_teardown()
@@ -8104,13 +8436,13 @@ def test_flow(payload):
     # the proven scenarios to the PR — so the scenario gate (S3a) inside the runner then sees the
     # coverage complete. Opt-in and best-effort: disabled or unfillable leaves the gap for S3a to
     # block. Runs before the runner clones, so the pushed scenarios are in the branch it pulls.
-    autofill = _scenario_autofill(payload)
+    autofill = _scenario_autofill(payload, stack)
     if autofill.get("ran"):
         print("[agent-task-node] scenario autofill: filled=%s escalate=%s"
               % (autofill.get("filled"), autofill.get("escalate")), flush=True)
 
     runner = _runner_name("test", piid)  # so a timeout can remove it — see _runner_name
-    cmd = ["docker", "run", "--rm", "--name", runner, "--network", net,
+    cmd = ["docker", "run", "--rm", "--name", runner, "--network", stack["net"] if stack else net,
            # claude auth for the runner's AI semantic review step (uiux-ai-review.mjs): pass the
            # SAME long-lived OAuth token the agent uses (env, not a shared-home mount — the mount
            # caused a .credentials backup/corruption race). Empty/invalid -> the runner's
@@ -8120,12 +8452,17 @@ def test_flow(payload):
            # testReport.reason and so into the Data Index (2026-10-21). GH_TOKEN below likewise.
            "-e", "CLAUDE_CODE_OAUTH_TOKEN",
            "-e", "IS_SANDBOX=1",
-           "-e", "MINIO_URL=" + os.environ.get("TEST_MINIO_URL", "http://aaf-minio:9000"),
-           "-e", "MINIO_USER=" + os.environ.get("MINIO_ROOT_USER", "minioadmin"),
-           "-e", "MINIO_PASS=" + os.environ.get("MINIO_ROOT_PASSWORD", "minioadmin"),
            "-e", "MINIO_BUCKET=arcana-attachments",
-           "-e", "INSTANCE=" + piid,
-           "-e", "API_TARGET=" + api_target]
+           "-e", "INSTANCE=" + piid]
+    if stack:
+        # 牆內:API / 引擎 / MinIO 都是這一套的,對外只經 proxy(見 _disposable_runner_env)。
+        for k, v in _disposable_runner_env(stack):
+            cmd += ["-e", "%s=%s" % (k, v)]
+    else:
+        cmd += ["-e", "MINIO_URL=" + os.environ.get("TEST_MINIO_URL", "http://aaf-minio:9000"),
+                "-e", "MINIO_USER=" + os.environ.get("MINIO_ROOT_USER", "minioadmin"),
+                "-e", "MINIO_PASS=" + os.environ.get("MINIO_ROOT_PASSWORD", "minioadmin"),
+                "-e", "API_TARGET=" + api_target]
     # C: per-app run-recipe from the Project Profile (defaults = dashboard, so aaf is unchanged). The
     # runner + journey/uiux mjs read these instead of hard-coding the dashboard build/port/login.
     _pf = _load_profile(payload)
@@ -8140,7 +8477,9 @@ def test_flow(payload):
             # profile), so the gate follows a renamed/moved guard instead of restating it.
             "-e", "RBACUI_ACTORS=" + str(_pf["auth"].get("rbacActors", "")),
             # Only meaningful with a PR-built backend; the harness itself refuses a shared API.
-            "-e", "SW_ACTORS=" + (str(_pf["auth"].get("scenarioActors", "")) if pr_backend_used else ""),
+            # 牆內(3A-2)整套都是拋棄式的,所以只改前端的 PR 也跑得了 —— 不必等 PR 自帶後端。
+            "-e", "SW_ACTORS=" + (str(_pf["auth"].get("scenarioActors", ""))
+                                  if (pr_backend_used or stack) else ""),
             # Whether the business chain SHOULD have run. Set when this PR touches the backend,
             # so the runner can tell "no backend change, legitimately not run" from "backend
             # change, but the isolated backend never came up, so the one mutating multi-actor
@@ -8191,7 +8530,7 @@ def test_flow(payload):
     # 架構稽核:在 agent 端跑(它已經在 docker run,runner 不必新增 socket),結果交給
     # runner 折進 allPass —— 判定要與其他閘出自同一個物件,否則兩邊會各說各話。
     try:
-        aq = _arch_qube(payload)
+        aq = _main_gate_skipped("Architecture Qube") if main_gate else _arch_qube(payload)
     except Exception as _aqe:                                    # noqa: BLE001
         # 例外不能靜默成「沒有這個閘」。notRun 會在 runner 端擋下來。
         aq = {"applicable": True, "ran": False, "reason": "agent-side error: %s" % _aqe,
@@ -8216,7 +8555,7 @@ def test_flow(payload):
     # SonarQube:同樣在 agent 端跑(runner 沒有 docker socket,也不該有),判定交給
     # runner 折進 allPass。讀的是絕對量測值而不是 PR 的品質閘 —— 那個閘對新 key 評 0 條。
     try:
-        sq = _sonar(payload)
+        sq = _main_gate_skipped("Sonar") if main_gate else _sonar(payload)
     except Exception as _sqe:                                    # noqa: BLE001
         sq = {"applicable": True, "ran": False, "fail": 0,
               "reason": "agent-side error: %s" % _sqe}
@@ -8239,19 +8578,33 @@ def test_flow(payload):
             # able to tell those two greens apart.
             rep["prBackendTested"] = pr_backend_used
             rep["prBackendApplicable"] = pr_backend_applicable
+            if stack:
+                # 截圖在拋棄式 MinIO 裡,拆之前搬到主 MinIO —— 報告裡的連結指那裡。
+                stack["evidenceCopied"] = _copy_evidence_out(stack, piid)
+            # 用完就拆,**在等 PR 的 CI 之前**。下面的 _pr_ci 最多等 PR_CI_WAIT_SECS(預設 1800 秒),
+            # 2026-12-11 實測:runner 跑完後堆疊(~1.3 GB)整整陪著等 Jenkins 排隊,什麼都沒在用。
+            # finally 那次照舊留著,當作例外路徑的保險;兩種 teardown 都是叫第二次不做事。
+            pr_teardown()
+            pr_teardown = lambda: None  # noqa: E731 — finally 讀的是這個名字的當下值
+            # 牆內還是舊路、記憶體峰值多少、拆乾淨沒有 —— 峰值量到拆掉那一刻為止。
+            rep["disposableStack"] = _stack_report(stack)
             # S3b: what the in-pipeline scenario auto-fill did (or why it didn't). An escalate here
             # means a touched flow's cell could not be filled falsifiably — the scenario gate in
             # the runner then blocks it, so this is legible rather than a silent skip.
             rep["scenarioAutofill"] = autofill
             # The PR's own build. Folded BEFORE the commit status is posted so the one-line
             # summary we publish cannot say "green" about a branch whose build is red.
-            _fold_ci(rep, _pr_ci(repo, branch, base))
-            _post_commit_status(repo, branch, rep)
+            if main_gate:
+                rep["mainGate"] = True   # 呼叫者就是 base 的 CI:不等它自己、不貼 arcana/sdlc-test(見 _main_gate)
+            else:
+                _fold_ci(rep, _pr_ci(repo, branch, base))
+                _post_commit_status(repo, branch, rep)
             return rep
         tail = _redact_secrets(((r.stderr or "") + (r.stdout or ""))[-400:])
         bad = {"allPass": False, "total": 0, "passed": 0,
                "reason": "runner emitted no TESTREPORT (exit %s): %s" % (r.returncode, tail)}
-        _post_commit_status(repo, branch, bad)
+        if not main_gate:
+            _post_commit_status(repo, branch, bad)
         return bad
     except Exception as e:
         if isinstance(e, subprocess.TimeoutExpired):

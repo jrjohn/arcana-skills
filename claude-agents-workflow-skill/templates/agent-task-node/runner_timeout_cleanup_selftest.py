@@ -23,7 +23,7 @@ def check(l, c):
     else: fail += 1; print("  ✗", l)
 
 for f, v in {"_start_pr_backend": lambda repo, branch, base, piid, net: (None, lambda: None),
-             "_scenario_autofill": lambda p: {"ran": False},
+             "_scenario_autofill": lambda p, stack=None: {"ran": False},
              "_load_profile": lambda p: {"app": {}, "run": {}, "auth": {}, "nav": {}, "flow": {}},
              "_gen_testcases": lambda p: "", "_resolve_testcases": lambda gen, path: ("", "none"),
              "_testcases_cache_path": lambda p: "/nonexistent", "_sdd_files": lambda p: [],

@@ -102,7 +102,9 @@ class FakeIPT:
 IPT = FakeIPT()
 RESOLVE = {"agent-dind": "172.30.9.2", "aaf-sim-autofill-selftest": "172.22.0.50",
            "aaf-arcana-cloud-rust": "172.22.0.10", "aaf-kogito-bpmn": "172.22.0.11",
-           "aaf-data-index": "172.22.0.12"}
+           "aaf-data-index": "172.22.0.12",
+           "disposable-engine": "172.31.5.11", "disposable-api": "172.31.5.10",
+           "disposable-data-index": "172.31.5.12"}
 if has("_ipt"):
     m._ipt = IPT
     m._wall_resolve = lambda h: RESOLVE.get(h)
@@ -333,6 +335,28 @@ check("其他 AI 工作階段(gid 1001)在同一時間仍連不到那個引擎",
       verdict(m._wall_rules() if has("_wall_rules") else [], "172.22.0.50", 8080, gid=1001,
               chains={"AGENT_WALL_TMP": tmp, "AGENT_WALL_DYN": []}) == "REJECT")
 check("clone 網址沒有 token", af.get("clone") and not any("@" in x and "github.com" in x for x in af["clone"]))
+
+# D2. 拋棄式堆疊那條路(3A-2 與 3A-1 合併後):同樣走牆,不能把整份環境交出去。
+#     合併時抓到:3A-2 這條路原本是 dict(os.environ) + update —— 牆開著也會把 server 的祕密全給 PR 的腳本。
+af.clear()
+subprocess.run = fake_run2
+try:
+    res2 = m._scenario_autofill({"_piid": "selftest", "repo": "jrjohn/arcana-ai-bpm"},
+                                stack={"ok": True, "net": "aafd-selftest_stack", "api": "http://disposable-api:8080"})
+except Exception as e:  # noqa: BLE001
+    res2 = {"error": str(e)}
+subprocess.run = real_run
+acmd2, aenv2 = af.get("cmd") or [], af.get("env") or {}
+check("拋棄式那條路:autofill 有跑到(%s)" % res2, bool(acmd2))
+check("拋棄式那條路:也以 setpriv 降成 uid 1001 / gid 1002", acmd2[:5] == [m.__dict__.get("_SETPRIV", "?"), "--reuid", "1001", "--regid", "1002"])
+check("拋棄式那條路:環境沒有任何服務祕密(找到:%s)" % (secret_leaks(aenv2) or "無"), not secret_leaks(aenv2))
+check("拋棄式那條路:環境沒有 GH_TOKEN", "GH_TOKEN" not in aenv2)
+check("拋棄式那條路:位址是 disposable-*(SIM_ENGINE_URL=%s)" % aenv2.get("SIM_ENGINE_URL"),
+      aenv2.get("SIM_ENGINE_URL") == "http://disposable-engine:8080" and aenv2.get("SIM_API_URL") == "http://disposable-api:8080")
+tmp2 = af.get("tmp_during") or []
+check("拋棄式那條路:執行期間只對 gid 1002 放行拋棄式引擎 172.31.5.11:8080",
+      ["-d", "172.31.5.11/32", "-p", "tcp", "--dport", "8080", "-m", "owner", "--gid-owner", "1002", "-j", "ACCEPT"] in tmp2)
+check("拋棄式那條路:結束後臨時放行撤乾淨", IPT.t[False].get("AGENT_WALL_TMP", ["?"]) == [])
 
 # ── E. scenario-matrix ───────────────────────────────────────────────────────────
 print("E. scenario-matrix(checkout 裡的檔案)")
