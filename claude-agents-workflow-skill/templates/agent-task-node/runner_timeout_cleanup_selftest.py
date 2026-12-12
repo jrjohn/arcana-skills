@@ -29,10 +29,15 @@ for f, v in {"_start_pr_backend": lambda repo, branch, base, piid, net: (None, l
              "_testcases_cache_path": lambda p: "/nonexistent", "_sdd_files": lambda p: [],
              "_gen_journeys": lambda p: "", "_gen_api_checks": lambda p: "",
              "_arch_qube": lambda p: {"applicable": False}, "_sonar": lambda p: {"applicable": False},
-             "_fold_ci": lambda rep, ci: None, "_pr_ci": lambda *a: {}, "_post_commit_status": lambda *a: None}.items():
+             "_fold_ci": lambda rep, ci: None, "_pr_ci": lambda *a: {}, "_post_commit_status": lambda *a: None,
+             # base 的設定檔、PR 檔案清單都要打網路 —— aaf main 12-12 起宣告了 test.disposableStack,
+             # 不擋的話 test_flow 會真的 clone PR、真的起拋棄式後端(12-12 實測:clone 了、因分支不存在才停)。
+             "_base_profile": lambda repo, base: {}, "_touches_backend": lambda *a, **k: False,
+             "_touched_flows": lambda p: []}.items():
     setattr(m, f, v)
 
 calls = []
+unexpected = []
 mode = {"run": "timeout"}
 _real_run = subprocess.run
 def fake_run(cmd, *a, **k):
@@ -44,7 +49,9 @@ def fake_run(cmd, *a, **k):
     if isinstance(cmd, list) and cmd[:2] == ["docker", "rm"]:
         calls.append(("rm", list(cmd)))
         return subprocess.CompletedProcess(cmd, 0, "", "")
-    return _real_run(cmd, *a, **k)
+    # 「不打網路、不碰 docker」要真的成立:其他指令一律不放行,記下來讓最後一條檢查紅。
+    unexpected.append(cmd if isinstance(cmd, list) else [str(cmd)])
+    return subprocess.CompletedProcess(cmd, 1, "", "selftest: 不放行真的指令")
 
 def name_of(cmd):
     return cmd[cmd.index("--name") + 1] if "--name" in cmd and cmd.index("--name") + 1 < len(cmd) else None
@@ -85,6 +92,10 @@ uname = name_of(runs[0]) if runs else None
 check("走到逾時那條路", "timed out" in json.dumps(res or {}))
 check("稽核的 runner 也有 --name(得到:%s)" % uname, bool(uname))
 check("逾時後用同一個名字 docker rm -f", any(c[:3] == ["docker", "rm", "-f"] and uname and c[3] == uname for c in rms))
+
+print("自己不碰真的東西")
+check("整支跑下來沒有任何沒被替身擋下的真指令(找到:%s)" % ([" ".join(map(str, c[:4])) for c in unexpected[:5]] or "無"),
+      not unexpected)
 
 print("\n%s —— %d 過 / %d 不過" % ("pass" if not fail else "FAIL", ok, fail))
 sys.exit(1 if fail else 0)

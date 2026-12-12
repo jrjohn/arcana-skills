@@ -36,12 +36,18 @@ def rec(name, ret):
     return f
 
 for f, v in {"_start_pr_backend": lambda repo, branch, base, piid, net: (None, lambda: None),
-             "_scenario_autofill": lambda p: {"ran": False},
+             "_scenario_autofill": lambda p, stack=None: {"ran": False},
              "_load_profile": lambda p: {"app": {}, "run": {}, "auth": {}, "nav": {}, "flow": {}},
              "_gen_testcases": lambda p: "", "_resolve_testcases": lambda gen, path: ("", "regression"),
              "_testcases_cache_path": lambda p: "", "_sdd_files": lambda p: [],
              "_gen_journeys": lambda p: "", "_gen_api_checks": lambda p: "",
-             "_gh_pr_head_ref": lambda url: "feat/x"}.items():
+             "_gh_pr_head_ref": lambda url: "feat/x",
+             # base 的設定檔要打網路;aaf main 12-12 起宣告了 test.disposableStack,不擋的話這支會
+             # 真的 clone、真的起一整套拋棄式後端(12-12 實測:起了 aafd-main-ui-gate 九個容器)。
+             # 這裡量的是 mainGate 的判斷,不是堆疊 —— 堆疊有 disposable_stack_selftest。
+             "_base_profile": lambda repo, base: {},
+             "_touches_backend": lambda *a, **k: False,     # 這兩支會打 gh api 查 PR 檔案清單
+             "_touched_flows": lambda p: []}.items():
     setattr(m, f, v)
 m._arch_qube = rec("arch_qube", {"applicable": True, "ran": True, "fail": 0, "notRun": 0, "targets": []})
 m._sonar = rec("sonar", {"applicable": True, "ran": True, "fail": 0})
@@ -49,6 +55,7 @@ m._pr_ci = rec("pr_ci", {"applicable": True, "verdict": "notRun", "summary": "pe
 m._post_commit_status = rec("post_status", None)
 
 runs = []
+unexpected = []
 emit = {"report": True}
 _real_run = subprocess.run
 def fake_run(cmd, *a, **k):
@@ -58,7 +65,10 @@ def fake_run(cmd, *a, **k):
         return subprocess.CompletedProcess(cmd, 0 if emit["report"] else 1, out, "")
     if isinstance(cmd, list) and cmd[:2] == ["docker", "rm"]:
         return subprocess.CompletedProcess(cmd, 0, "", "")
-    return _real_run(cmd, *a, **k)
+    # 「不打網路、不需要 docker」要真的成立:其他指令一律不放行,記下來讓檢查紅。
+    # (以前是 return _real_run(...) —— 沒擋到的呼叫會默默變成真的動作。)
+    unexpected.append(cmd if isinstance(cmd, list) else [str(cmd)])
+    return subprocess.CompletedProcess(cmd, 1, "", "main_gate_selftest: 不放行真的指令")
 
 def run_test(payload, report=True):
     runs.clear(); calls.clear(); emit["report"] = report
@@ -111,6 +121,10 @@ check("回 allPass=false 與原因", rep.get("allPass") is False and "no TESTREP
 check("mainGate 也不貼狀態", "post_status" not in calls)
 rep = run_test({"branch": "main", "base": "main"}, report=False)
 check("對照組:不帶 mainGate 照舊貼", "post_status" in calls)
+
+print("6. 自己不碰真的東西")
+check("整支跑下來沒有任何沒被替身擋下的真指令(找到:%s)" % ([" ".join(map(str, c[:4])) for c in unexpected[:5]] or "無"),
+      not unexpected)
 
 print("\n%s —— %d 過 / %d 不過" % ("pass" if not fail else "FAIL", ok, fail))
 sys.exit(1 if fail else 0)
