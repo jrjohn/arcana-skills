@@ -104,7 +104,7 @@ Registered against `Bash` and `Read` matchers. Inspects the tool input and appli
 
 Doesn't block anything — it preempts. When the user's prompt contains "look something up" intent (identity / history / status / question keywords), this hook:
 
-1. Runs `crs osearch <prompt>` cross-project
+1. Runs `crs osearch --for-prompt <prompt>` cross-project (falls back to plain `osearch` when the installed crs does not list `--for-prompt`). `--for-prompt` drops tool results, earlier injected lookups and the identical prompt, so the injection carries conclusions rather than the archive's echoes of itself — see SKILL.md, CLI `osearch`
 2. Injects top hits as `additionalContext` (Claude sees them in its first turn)
 3. **After** osearch actually runs, sets the `osearch_marker` + preflight sentinel (an empty result still counts as "consulted"; a cooldown skip or timeout kill does **not** — those exit before the marker is set, so the gate correctly stays closed)
 
