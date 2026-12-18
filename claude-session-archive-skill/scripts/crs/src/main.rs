@@ -268,6 +268,10 @@ enum Cmd {
         /// Manual since override in relative hours (beats auto date-extraction).
         #[arg(long)]
         since: Option<i64>,
+        /// Output for prompt-injection hooks: drop tool output, non-dialogue rows
+        /// and earlier injected lookups; put conclusions before tool calls.
+        #[arg(long = "for-prompt")]
+        for_prompt: bool,
     },
     /// Baseline RAG eval: precision@k / recall@k / MRR of osearch vs an automated
     /// pg_fts ∩ metadata ground-truth oracle over a query set. (pg-backend)
@@ -5007,7 +5011,7 @@ fn extract_filters(query: &str) -> (String, Option<chrono::DateTime<Utc>>, Optio
 }
 
 #[cfg(feature = "pg-backend")]
-fn cmd_osearch(query: &str, project: Option<&str>, limit: usize, no_img: bool, with_id: bool, since_hours: Option<i64>) -> Result<()> {
+fn cmd_osearch(query: &str, project: Option<&str>, limit: usize, no_img: bool, with_id: bool, since_hours: Option<i64>, for_prompt: bool) -> Result<()> {
     let include_img = !no_img;
     // Self-query: auto-extract date/project from the NL query; explicit args win.
     let (cleaned, ex_since, ex_until, ex_project) = extract_filters(query);
@@ -5042,9 +5046,15 @@ fn cmd_osearch(query: &str, project: Option<&str>, limit: usize, no_img: bool, w
                 Err(_) => Vec::new(),
             }
         });
-        let r = osearch_ranked(&mut pg, &http, text, eff_project.as_deref(), limit, include_img, eff_since, eff_until);
+        // --for-prompt drops rows after ranking, so over-fetch to still fill `limit`.
+        let fetch = if for_prompt { limit * 3 } else { limit };
+        let r = osearch_ranked(&mut pg, &http, text, eff_project.as_deref(), fetch, include_img, eff_since, eff_until);
         (r, sk.join().unwrap_or_default())
     });
+    let mut r = r;
+    if for_prompt {
+        r.ranked = prompt_context_rows(std::mem::take(&mut r.ranked), query, limit);
+    }
 
     // Printed BEFORE the rows, because it answers a different question: the rows
     // say "here is what you did", a skill says "here is how this is done, don't
@@ -5067,6 +5077,34 @@ fn cmd_osearch(query: &str, project: Option<&str>, limit: usize, no_img: bool, w
     eprintln!("\n# osearch(RRF): pin={} recall={} orient={} → {} fused, top {} shown",
         r.pin_n, r.recall_n, r.orient_n, r.fused_n, r.ranked.len());
     Ok(())
+}
+
+/// Rows worth injecting into a prompt. Reported 2026-12-17 from a Windows user:
+/// the auto lookup's top hits were all tool output and transcripts of earlier
+/// lookups, while the answer sat in an assistant reply further down. Two causes:
+///   1. Feedback loop — every injected lookup is archived with the session, and
+///      it shares most words with the next similar question, so it outranks the
+///      conversation it was quoting. It is never a source, only an echo.
+///   2. Tool results and non-dialogue rows (attachments, system) match many words
+///      but carry no conclusion.
+///
+/// Tool calls are kept but placed after dialogue: the command used is sometimes
+/// the answer ("how did I query X"), yet a stated conclusion is the better lead.
+/// The prompt itself is dropped too: once archived, an earlier asking of the same
+/// question is its own best match and tells the reader nothing new.
+#[cfg(feature = "pg-backend")]
+fn prompt_context_rows<T>(ranked: Vec<(PgRow, T)>, query: &str, limit: usize) -> Vec<(PgRow, T)> {
+    let q = query.trim();
+    let keep = |r: &PgRow| {
+        matches!(r.role.as_str(), "user" | "assistant")
+            && !(r.role == "user" && r.content.trim() == q)
+            && !r.content.contains("Auto-archive lookup")
+            && !r.content.trim_start().starts_with("[TOOL_RESULT]")
+    };
+    let is_tool = |r: &PgRow| r.content.trim_start().starts_with("[TOOL_USE");
+    let (tools, dialogue): (Vec<_>, Vec<_>) =
+        ranked.into_iter().filter(|(r, _)| keep(r)).partition(|(r, _)| is_tool(r));
+    dialogue.into_iter().chain(tools).take(limit).collect()
 }
 
 // ─────────────────────────── row importance (pg-backend) ───────────────────────────
@@ -6376,7 +6414,7 @@ fn main() -> Result<()> {
         #[cfg(feature = "pg-backend")]
         Cmd::DistillMissing { workers, limit, project_prefix } => cmd_distill_missing(workers, limit, project_prefix),
         #[cfg(feature = "pg-backend")]
-        Cmd::Osearch { query, project, limit, no_img, with_id, since } => cmd_osearch(&query, project.as_deref(), limit, no_img, with_id, since),
+        Cmd::Osearch { query, project, limit, no_img, with_id, since, for_prompt } => cmd_osearch(&query, project.as_deref(), limit, no_img, with_id, since, for_prompt),
         #[cfg(feature = "pg-backend")]
         Cmd::OsearchEval { queryset, k, variant } => cmd_osearch_eval(&queryset, k, &variant),
         Cmd::Doctor => cmd_doctor(),
@@ -6427,5 +6465,46 @@ mod account_tag_tests {
         let keep = account_options_url("host=h options='-c x=1'".into(), Some("amy@example.com"), None);
         assert_eq!(keep, "host=h options='-c x=1'");
         assert_eq!(account_options_url("host=h".into(), None, None), "host=h");
+    }
+}
+
+#[cfg(all(test, feature = "pg-backend"))]
+mod prompt_context_tests {
+    use super::*;
+    fn row(role: &str, content: &str) -> (PgRow, u8) {
+        (PgRow { id: None, ts: None, project: String::new(), session_id: String::new(),
+                 role: role.into(), tool_name: None, content: content.into(), score: None }, 0)
+    }
+    fn contents(v: &[(PgRow, u8)]) -> Vec<&str> { v.iter().map(|(r, _)| r.content.as_str()).collect() }
+
+    #[test]
+    fn drops_echoes_tool_results_and_non_dialogue() {
+        let out = prompt_context_rows(vec![
+            row("user", "Auto-archive lookup (osearch top hits): 一銀對帳"),
+            row("user", "[TOOL_RESULT] 一銀對帳 1752 ms"),
+            row("attachment", "一銀對帳 CLAUDE.md"),
+            row("user", "上次一銀對帳的差異"),
+            row("assistant", "一銀對帳差異 17,661"),
+        ], " 上次一銀對帳的差異 ", 10);
+        assert_eq!(contents(&out), vec!["一銀對帳差異 17,661"]);
+    }
+
+    #[test]
+    fn dialogue_before_tool_calls_and_limit_applies_after() {
+        let out = prompt_context_rows(vec![
+            row("assistant", "[TOOL_USE PowerShell] csearch 一銀"),
+            row("assistant", "結論 A"),
+            row("user", "問題 B"),
+        ], "q", 2);
+        assert_eq!(contents(&out), vec!["結論 A", "問題 B"]);
+    }
+
+    #[test]
+    fn tool_calls_still_fill_remaining_slots() {
+        let out = prompt_context_rows(vec![
+            row("assistant", "[TOOL_USE Bash] fg api"),
+            row("assistant", "結論"),
+        ], "q", 5);
+        assert_eq!(contents(&out), vec!["結論", "[TOOL_USE Bash] fg api"]);
     }
 }

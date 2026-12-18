@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   vsearch — semantic search over Claude session archive (Ollama + sqlite-vec).
 
