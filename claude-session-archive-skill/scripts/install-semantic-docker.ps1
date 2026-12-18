@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Docker variant of install-semantic.ps1 for Windows.
 

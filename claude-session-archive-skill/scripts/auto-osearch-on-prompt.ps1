@@ -1,4 +1,4 @@
-# UserPromptSubmit hook (Windows) — archive lookup auto-trigger.
+﻿# UserPromptSubmit hook (Windows) — archive lookup auto-trigger.
 #
 # Detects "look up something historical / identity / status" intent in the
 # user's prompt, runs crs.exe osearch behind the scenes, and injects top
@@ -22,7 +22,11 @@
 # Registration: UserPromptSubmit (see install.ps1)
 
 $ErrorActionPreference = 'SilentlyContinue'
-$input_raw = [Console]::In.ReadToEnd()
+# Claude Code sends UTF-8 on stdin and crs.exe prints UTF-8. Windows PowerShell 5.1
+# decodes both with the ANSI code page (cp950 on zh-TW), turning Chinese into
+# mojibake so no Chinese trigger word ever matches. Read and decode as UTF-8.
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$input_raw = (New-Object IO.StreamReader([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false))).ReadToEnd()
 
 try {
     $payload = $input_raw | ConvertFrom-Json
@@ -63,7 +67,11 @@ if (-not $crs) { exit 0 }
 # osearch typically returns in ~500ms — 1.1s; if Ollama is down it fails fast.
 $searched = $false
 try {
-    $result = & $crs osearch $prompt 2>$null | Select-Object -First 8 | Out-String
+    # --for-prompt (crs >= this change) drops tool output and earlier injected
+    # lookups; an older crs.exe rejects the flag, so fall back to the plain call.
+    $osArgs = @('osearch', $prompt)
+    if ((& $crs osearch --help 2>$null | Out-String) -match 'for-prompt') { $osArgs += '--for-prompt' }
+    $result = & $crs @osArgs 2>$null | Select-Object -First 8 | Out-String
     $searched = $true
 } catch {
     $result = ''
