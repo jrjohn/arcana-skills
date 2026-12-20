@@ -36,7 +36,10 @@ def rec(name, ret):
     return f
 
 for f, v in {"_start_pr_backend": lambda repo, branch, base, piid, net: (None, lambda: None),
-             "_scenario_autofill": lambda p: {"ran": False},
+             # 3A-2 (#125) added a second path that builds and starts a whole stack
+             # when the base declares one. Not stubbed, the selftest really built it.
+             "_disposable_decl": lambda profile: None,
+             "_scenario_autofill": lambda p, stack=None: {"ran": False},
              "_load_profile": lambda p: {"app": {}, "run": {}, "auth": {}, "nav": {}, "flow": {}},
              "_gen_testcases": lambda p: "", "_resolve_testcases": lambda gen, path: ("", "regression"),
              "_testcases_cache_path": lambda p: "", "_sdd_files": lambda p: [],
