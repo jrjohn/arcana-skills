@@ -289,6 +289,109 @@ check("沒有 _piid 的呼叫:cwd 不是 /root(claude-agent 進不去)(%s)" % cw
 check("沒有 _piid 的呼叫:也有自己的 CLAUDE_CONFIG_DIR", (env.get("CLAUDE_CONFIG_DIR") or "").startswith(WORK))
 subprocess.run = real_run
 
+# ── C2. GitHub App 安裝 token(2026-12-20)────────────────────────────────────────
+# fine-grained PAT 讀不到私人 repo 的 Actions 檢查 → 改由 App 換 1 小時唯讀 token。真的簽 JWT(openssl
+# 現產一把 RSA 測試金鑰、再用公鑰驗);GitHub 那一端換成假的 urlopen(不打網路)。
+print("C2. GitHub App 安裝 token")
+if hasattr(m, "_ai_gh_token") and hasattr(m, "_gh_app_jwt"):
+    import base64 as _b64, datetime as _dt, urllib.request as _ur
+    KEYF, PUBF = os.path.join(WORK, "app-test.pem"), os.path.join(WORK, "app-test.pub")
+    real_run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", KEYF],
+             capture_output=True, check=True)
+    real_run(["openssl", "pkey", "-in", KEYF, "-pubout", "-out", PUBF], capture_output=True, check=True)
+    KEY = open(KEYF, "rb").read()
+    APP_TOK = "ghs_SELFTESTappINSTALLtoken-0000.0000_0000000000000000000000000005"
+
+    def jwt_ok(jwt):
+        """(簽章用公鑰驗得過, payload)"""
+        h, b, sig = jwt.split(".")
+        pad = lambda x: x + "=" * (-len(x) % 4)
+        sigf = os.path.join(WORK, "jwt.sig")
+        open(sigf, "wb").write(_b64.urlsafe_b64decode(pad(sig)))
+        r = real_run(["openssl", "dgst", "-sha256", "-verify", PUBF, "-signature", sigf],
+                     input=("%s.%s" % (h, b)).encode(), capture_output=True)
+        return r.returncode == 0, json.loads(_b64.urlsafe_b64decode(pad(b)))
+
+    good, pl = jwt_ok(m._gh_app_jwt("12345", KEY, now=1_800_000_000))
+    check("JWT 簽章用公鑰驗得過(金鑰經 pipe 交給 openssl)", good)
+    check("JWT 的 iss 是 App ID、效期 ≤ 10 分鐘(%s)" % pl, pl.get("iss") == "12345" and 0 < pl["exp"] - pl["iat"] <= 600)
+
+    reqs, resp = [], {}
+    class _R:
+        def __init__(self, body): self.body = body
+        def read(self): return self.body
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    def fake_urlopen(req, timeout=None):
+        reqs.append(req)
+        if resp.get("raise"):
+            raise OSError("selftest: GitHub 連不上")
+        return _R(json.dumps(resp["body"]).encode())
+    def gh_resp(perms=None, secs=3600):
+        exp = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(seconds=secs)
+        return {"token": APP_TOK, "expires_at": exp.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "permissions": perms or dict(m._GH_APP_PERMS)}
+    real_urlopen, real_jwt_fn = _ur.urlopen, m._gh_app_jwt
+    _ur.urlopen = fake_urlopen
+    os.environ.update({"AGENT_GH_APP_ID": "12345", "AGENT_GH_APP_INSTALLATION_ID": "678",
+                       "AGENT_GH_APP_KEY_B64": _b64.b64encode(KEY).decode()})
+    try:
+        m._GH_APP_CACHE.update(token="", exp=0.0)
+        resp.update(body=gh_resp())
+        tok = m._ai_gh_token(3300)
+        check("App 有設 → 給的是換來的安裝 token", tok == APP_TOK)
+        r0 = reqs[0] if reqs else None
+        body = json.loads(r0.data) if r0 else {}
+        check("打的是 POST /app/installations/678/access_tokens(%s)" % (r0 and r0.full_url),
+              r0 is not None and r0.get_method() == "POST" and r0.full_url.endswith("/app/installations/678/access_tokens"))
+        check("要的權限全是 read、含 checks(%s)" % body.get("permissions"),
+              body.get("permissions", {}).get("checks") == "read"
+              and set(body.get("permissions", {}).values()) == {"read"})
+        auth = (r0.get_header("Authorization") or "") if r0 else ""
+        check("帶的 JWT 用 App 金鑰簽、驗得過", auth.startswith("Bearer ") and jwt_ok(auth[7:])[0])
+        n = len(reqs)
+        check("短工作(600 秒)→ 用快取、不重換", m._ai_gh_token(600) == APP_TOK and len(reqs) == n)
+        check("剩的時間不夠這次的時限(3550 秒)→ 重換", m._ai_gh_token(3550) == APP_TOK and len(reqs) == n + 1)
+
+        m._GH_APP_CACHE.update(token="", exp=0.0)
+        resp.update(body=gh_resp(perms=dict(m._GH_APP_PERMS, contents="write")))
+        check("回來的權限有 write → 不給(fail closed)", m._ai_gh_token(600) == "")
+        resp["raise"] = True
+        check("GitHub 連不上 → 不給", m._ai_gh_token(600) == "")
+        resp.pop("raise")
+
+        # 經過真正的 _invoke_claude_once:App 換不到時,環境裡也不能出現 server 的 GH_TOKEN 或舊 PAT
+        os.environ["AGENT_CLAUDE_GH_TOKEN"] = AI_GH
+        subprocess.run = fake_run                  # 底下 openssl 也是假的 → 簽章換成固定值,只測「換 token」這段
+        m._gh_app_jwt = lambda *a, **k: "h.b.s"
+        m._GH_APP_CACHE.update(token="", exp=0.0)
+        resp["raise"] = True
+        call, err = claude_call({"_piid": "pi-selftest", "_node": "Merge"})
+        env = call.get("env") or {}
+        check("App 換不到 → 環境沒有 GH_TOKEN(不退回 server 的、也不退回舊 PAT)", "GH_TOKEN" not in env)
+        resp.pop("raise")
+        resp.update(body=gh_resp())
+        m._GH_APP_CACHE.update(token="", exp=0.0)
+        call, err = claude_call({"_piid": "pi-selftest", "_node": "Merge"})
+        env = call.get("env") or {}
+        check("App 跟 PAT 都有設 → AI 拿到的是 App 的 token", env.get("GH_TOKEN") == APP_TOK)
+        check("AI 環境沒有 App 金鑰 / App 設定", not any(k.startswith("AGENT_GH_APP") for k in env))
+        subprocess.run = real_run
+
+        red = m._redact_secrets("t=%s k=%s" % (APP_TOK, os.environ["AGENT_GH_APP_KEY_B64"]))
+        check("App token 與金鑰都會被遮(console / 報告)", APP_TOK not in red and os.environ["AGENT_GH_APP_KEY_B64"] not in red)
+        other = "ghs_SELFTESTolderTOKEN-1111.2222_33333333333333333333333333333333"
+        check("不在快取裡的舊 App token(含 - . _)整串遮掉", other[4:] not in m._SECRET_SHAPES.sub("<r>", "x " + other + " y"))
+    finally:
+        subprocess.run = real_run
+        _ur.urlopen = real_urlopen
+        m._gh_app_jwt = real_jwt_fn
+        for k in ("AGENT_GH_APP_ID", "AGENT_GH_APP_INSTALLATION_ID", "AGENT_GH_APP_KEY_B64", "AGENT_CLAUDE_GH_TOKEN"):
+            os.environ.pop(k, None)
+        m._GH_APP_CACHE.update(token="", exp=0.0)
+else:
+    check("server.py 有 _ai_gh_token / _gh_app_jwt(12-20 之前沒有)", False)
+
 # ── D. scenario-autofill ─────────────────────────────────────────────────────────
 print("D. scenario-autofill(PR 的檔案)")
 FLOWSIM = os.path.join(WORK, "flow-sim")

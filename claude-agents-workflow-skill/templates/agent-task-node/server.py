@@ -3062,8 +3062,9 @@ def _result_event(stdout):
 #      主機 docker.sock(root:root 660)、/root(700)都碰不到。
 #   2. 環境:**白名單**(_WALL_ENV_KEEP)。黑名單漏掉一個新祕密就是洩漏;白名單漏掉一個,只是某個
 #      工具少一個設定,而且會當場壞給人看。GitHub:server 的 GH_TOKEN(能推、能合)一律不給;
-#      AGENT_CLAUDE_GH_TOKEN 有設才當 GH_TOKEN 給 —— 建議唯讀,PmReview / RootCause / Merge /
-#      implement 都會跑 `gh pr diff/view/checks`(12-04~11 的 console 實測)。
+#      AI 的 GH_TOKEN 由 _ai_gh_token 給:GitHub App(AGENT_GH_APP_*)有設就是它換來的 1 小時唯讀
+#      安裝 token,否則是 AGENT_CLAUDE_GH_TOKEN。PmReview / RootCause / Merge / implement 都會跑
+#      `gh pr diff/view/checks`(12-04~11 的 console 實測)—— 為什麼不用 fine-grained PAT 見 _ai_gh_token 上方。
 #   3. 網路:容器內 iptables 依 uid(_wall_rules)。私網、主機、Mac 區網一律拒;放行 DNS、本容器的
 #      loopback(AI 自己起的 ng test / cargo test 伺服器;本容器 :8090 改由 _wall_gate 依對端 uid
 #      只放 /task/consult)、AI 自己的 docker(agent-dind)、Ollama(專案記憶)、公網 443。
@@ -3314,15 +3315,103 @@ def _wall_check():
     return True, ""
 
 
-def _wall_env(extra=None):
-    """AI 工作階段的環境:白名單 + HOME/USER + DOCKER_HOST(AI 自己的 docker)+ 呼叫端明給的。"""
+# ── AI 的 GitHub 憑證:GitHub App 的安裝 token(2026-12-20)──────────────────────────────────
+# fine-grained PAT 讀不到**私人 repo 的 GitHub Actions 檢查**(GitHub 官方列的缺口:不能呼叫 Checks
+# API)。12-20 實測 aaf #1167:`gh pr checks` 整個失敗「Resource not accessible by personal access
+# token」—— Merge 的合併前確認、fix 的等 CI 都靠它,換上 PAT 這兩步就卡住。GitHub App 的安裝 token
+# 有 checks:read,而 App 本身只被授與 read:唯讀由 GitHub 保證,不靠我們的程式。
+#
+# token 1 小時過期。每個 AI 工作階段拿一把「剩下時間 > 這次的時限 + 2 分」的(實作最長 3300 秒,所以
+# 幾乎都是現換)。換不到 → 這次不給 GH_TOKEN(AI 的 gh 當場失敗,看得見),**絕不退回 server 的
+# GH_TOKEN**;回應裡有任何非 read 的權限也一樣不給。App 沒設時沿用 AGENT_CLAUDE_GH_TOKEN。
+# 金鑰(AGENT_GH_APP_KEY_B64)只在 server 的環境,AI 的白名單環境沒有它;簽章時經 pipe 交給 openssl,
+# 不落地(/work 是 fakeowner 掛載,檔案權限不生效,放那裡 AI 讀得到)。
+_GH_APP_PERMS = {"contents": "read", "pull_requests": "read", "checks": "read",
+                 "statuses": "read", "actions": "read", "metadata": "read"}
+_GH_APP_CACHE = {"token": "", "exp": 0.0}
+_GH_APP_LOCK = threading.Lock()
+_GH_API = os.environ.get("AGENT_GH_API", "https://api.github.com")
+
+
+def _b64url(b):
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+
+def _gh_app_jwt(app_id, key_pem, now=None):
+    """App 的 JWT(RS256,效期 9 分鐘、iat 往前 60 秒抵時鐘誤差)。金鑰經 pipe 給 openssl,不寫檔。"""
+    now = int(now if now is not None else time.time())
+    head = _b64url(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    body = _b64url(json.dumps({"iat": now - 60, "exp": now + 540, "iss": str(app_id)},
+                              separators=(",", ":")).encode())
+    rfd, wfd = os.pipe()
+    try:
+        os.write(wfd, key_pem)          # PEM 約 1.7KB,小於 pipe 緩衝,寫完再關不會卡
+        os.close(wfd)
+        wfd = -1
+        p = subprocess.run(["openssl", "dgst", "-sha256", "-sign", "/dev/fd/%d" % rfd, "-binary"],
+                           input=(head + "." + body).encode(), capture_output=True,
+                           pass_fds=(rfd,), timeout=30)
+    finally:
+        os.close(rfd)
+        if wfd >= 0:
+            os.close(wfd)
+    if p.returncode != 0 or not p.stdout:
+        raise RuntimeError("openssl 簽 JWT 失敗:%s" % p.stderr.decode(errors="replace")[-200:])
+    return head + "." + body + "." + _b64url(p.stdout)
+
+
+def _ai_gh_token(min_left=None):
+    """給 AI 的 GitHub token。App 有設 → 安裝 token(快取;剩不到 min_left+120 秒就換新);
+    App 沒設 → AGENT_CLAUDE_GH_TOKEN;都沒有或換不到 → ""。"""
+    app, inst = os.environ.get("AGENT_GH_APP_ID", ""), os.environ.get("AGENT_GH_APP_INSTALLATION_ID", "")
+    key_b64 = os.environ.get("AGENT_GH_APP_KEY_B64", "")
+    if not (app and inst and key_b64):
+        return os.environ.get("AGENT_CLAUDE_GH_TOKEN", "")
+    need = int(min_left if min_left is not None else TIMEOUT) + 120
+    with _GH_APP_LOCK:
+        if _GH_APP_CACHE["token"] and _GH_APP_CACHE["exp"] - time.time() > need:
+            return _GH_APP_CACHE["token"]
+        _GH_APP_CACHE.update(token="", exp=0.0)
+        try:
+            import urllib.request
+            jwt = _gh_app_jwt(app, base64.b64decode(key_b64))
+            req = urllib.request.Request(
+                "%s/app/installations/%s/access_tokens" % (_GH_API, inst), method="POST",
+                data=json.dumps({"permissions": _GH_APP_PERMS}).encode(),
+                headers={"Authorization": "Bearer " + jwt, "Accept": "application/vnd.github+json",
+                         "X-GitHub-Api-Version": "2022-11-28", "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                d = json.loads(r.read().decode())
+            tok = d.get("token") or ""
+            perms = d.get("permissions") or {}
+            wider = {k: v for k, v in perms.items() if v != "read"}
+            if not tok:
+                raise RuntimeError("回應沒有 token")
+            if wider or not perms:
+                raise RuntimeError("token 的權限不是全唯讀:%s" % (wider or "回應沒列權限"))
+            exp = datetime.datetime.strptime(d.get("expires_at") or "", "%Y-%m-%dT%H:%M:%SZ")
+            exp = exp.replace(tzinfo=datetime.timezone.utc).timestamp()
+            _GH_APP_CACHE.update(token=tok, exp=exp)
+            if exp - time.time() <= need:
+                print("[agent-task-node] GitHub App token 只剩 %d 秒,這次工作的時限是 %d 秒(照給)"
+                      % (exp - time.time(), need - 120), flush=True)
+            return tok
+        except Exception as e:  # noqa: BLE001
+            print("[agent-task-node] GitHub App token 換不到,這次 AI 沒有 GitHub 權限:%s"
+                  % _redact_secrets(str(e)), flush=True)
+            return ""
+
+
+def _wall_env(extra=None, gh_min_secs=None):
+    """AI 工作階段的環境:白名單 + HOME/USER + DOCKER_HOST(AI 自己的 docker)+ 呼叫端明給的。
+    gh_min_secs:這次工作的時限 —— 給的 GitHub token 至少要撐這麼久。"""
     env = {k: os.environ[k] for k in _WALL_ENV_KEEP if os.environ.get(k)}
     env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
     env["HOME"] = WALL_HOME
     env["USER"] = env["LOGNAME"] = WALL_USER
-    gh = os.environ.get("AGENT_CLAUDE_GH_TOKEN", "")
+    gh = _ai_gh_token(gh_min_secs)
     if gh:
-        env["GH_TOKEN"] = gh            # 給 AI 的那一把(建議唯讀),不是 server 的 GH_TOKEN
+        env["GH_TOKEN"] = gh            # 給 AI 的那一把(唯讀),不是 server 的 GH_TOKEN
     if os.path.exists(WALL_DIND_SOCK):
         env["DOCKER_HOST"] = "unix://" + WALL_DIND_SOCK
     for k, v in (extra or {}).items():
@@ -3670,7 +3759,7 @@ def _invoke_claude_once(prompt, schema, payload, wall, cwd=None):
         cfg_dir = cfg_dir or _wall_default_config()
         cwd = cwd or WALL_HOME          # server 的 cwd 是 /root(700),claude-agent 進不去
         _wall_prepare([cwd, cfg_dir] + [d for d in (payload.get("add_dirs") or []) if isinstance(d, str)])
-        run_env = _wall_env({"CLAUDE_CONFIG_DIR": cfg_dir})
+        run_env = _wall_env({"CLAUDE_CONFIG_DIR": cfg_dir}, gh_min_secs=wall)
         _argv = _wall_argv
     else:
         run_env = dict(os.environ)
@@ -7202,10 +7291,12 @@ def _rm_container(name):
         pass
 
 
-_SECRET_ENV = ("CLAUDE_CODE_OAUTH_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "ANTHROPIC_API_KEY")
+_SECRET_ENV = ("CLAUDE_CODE_OAUTH_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "ANTHROPIC_API_KEY",
+               "AGENT_CLAUDE_GH_TOKEN", "AGENT_GH_APP_KEY_B64")
 # Token SHAPES, for secrets that are not this process's env values (one the agent read from a file,
 # a second account's). GitHub: ghp_/gho_/ghu_/ghs_/ghr_ + 36, fine-grained github_pat_…; Anthropic sk-ant-….
-_SECRET_SHAPES = re.compile(r"\b(?:gh[opusr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|sk-ant-[A-Za-z0-9_-]{20,})")
+# 2026-12 起 App 安裝 token(ghs_)是 383 字、含 - . _ 的新格式 —— 只收英數字會遮到一半就停,後半段照樣露出。
+_SECRET_SHAPES = re.compile(r"\b(?:gh[opusr]_[A-Za-z0-9][A-Za-z0-9_.-]{29,}|github_pat_[A-Za-z0-9_]{40,}|sk-ant-[A-Za-z0-9_-]{20,})")
 
 
 def _redact_secrets(text):
@@ -7221,6 +7312,9 @@ def _redact_secrets(text):
         v = os.environ.get(k) or ""
         if len(v) >= 8:
             out = out.replace(v, "<%s redacted>" % k)
+    app_tok = _GH_APP_CACHE.get("token") or ""   # 給 AI 的 App token 不在環境變數裡,另外遮
+    if len(app_tok) >= 8:
+        out = out.replace(app_tok, "<AI GH_TOKEN redacted>")
     return _SECRET_SHAPES.sub("<token redacted>", out)
 
 
