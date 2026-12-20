@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Base installer for claude-session-archive on Windows.
 

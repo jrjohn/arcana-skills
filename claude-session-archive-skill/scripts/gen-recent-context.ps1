@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Windows port of gen-recent-context.sh — auto-generate per-project recent context for Memory.
 
@@ -61,7 +61,7 @@ if (-not $Slug) {
     # Try stdin JSON (SessionStart hook input)
     if ([Console]::IsInputRedirected) {
         try {
-            $stdin = [Console]::In.ReadToEnd()
+            $stdin = (New-Object IO.StreamReader([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false))).ReadToEnd()
             if ($stdin) {
                 $obj = $stdin | ConvertFrom-Json -ErrorAction SilentlyContinue
                 if ($obj -and $obj.cwd) { $ProjectDir = $obj.cwd }

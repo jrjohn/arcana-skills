@@ -146,6 +146,14 @@ osearch '品質法規部' network --with-id      # entity term → pin+recall ag
 
 **Fusion = adaptive weighted RRF** (`score = Σ w/(60+rank)`): NL queries (contain `?`/`？` or ≥12 chars) weight the semantic **recall** leg 2× so lexical stopword-fragment noise can't bury the answer; short exact-token/IP/hostname queries use equal weights so pin+recall cross-leg agreement wins. **osearch is a BLENDED front door, not a csearch superset** — it intentionally mixes semantic rows in. For pure exact-lexical lookups use `csearch` directly.
 
+**`--for-prompt` (2026-12-18) — output for prompt-injection hooks.** Keeps only `user`/`assistant` dialogue, drops tool results (`[TOOL_RESULT]`), earlier injected lookups (text containing `Auto-archive lookup`) and rows identical to the query, puts conclusions before tool calls (`[TOOL_USE …]`), and over-fetches 3× so `--limit` is still filled. Why: every injected lookup is archived with its session and then becomes the best match for the next similar prompt — the archive finds its own echoes — while tool output matches many words without carrying an answer. Measured on a ~50K-row archive, `上次一銀對帳的差異是什麼`: plain top 5 had no answer, `--for-prompt` top 3 were all answers. Both auto-lookup hooks pass it only when `crs osearch --help` lists it, so an older binary keeps working. Not for manual searching — there a tool call or result is often exactly what you want.
+
+```bash
+osearch --for-prompt '上次一銀對帳的差異是什麼'   # what the UserPromptSubmit hook runs
+```
+
+Known limit: only an *identical* earlier prompt is dropped; near-duplicates of short prompts ("目前狀況?" vs "目前狀況如何?") still rank high.
+
 **Only `osearch` opens the preflight sentinel (since v1.28).** CLAUDE.md preflight default is **osearch first**; `vsearch`/`csearch` are manual shortcuts for "skip the funnel, go straight to one leg" and — on their own — do **not** unlock the gate until osearch has run once this session (they only *refresh* an already-opened session).
 
 #### Distillation (Mac GPU only — `distill-missing` / `distill-init`)
@@ -340,7 +348,7 @@ Claude session              ← Has all of the above in context
 | Hook | Event | What it does |
 |---|---|---|
 | `archive-preflight.sh` (`.ps1` on Windows) | PreToolUse (Bash + Read) | **Reactive**. **Hard-denies** raw sqlite3 SEARCH against sessions.db (LIKE / MATCH / msg_fts / GLOB) regardless of sentinel — csearch is the only supported interface for content. Sentinel-gated: sqlite3 metadata queries, memory-file grep/Read, SSH/local log dig, `git log --grep`. **Only `osearch` opens a session** (sets `osearch_marker` + sentinel, since v1.28); `vsearch`/`csearch` refresh the sentinel only after osearch has opened it. Sentinel (`/tmp/claude-archive-preflight-<sid>`) is **TTL 30 min**, forcing a re-search after the post-compact gap |
-| `auto-osearch-on-prompt.sh` | UserPromptSubmit | **Proactive**. On prompts containing identity / history / status / question keywords, auto-runs `crs osearch <prompt>`, injects top hits as `additionalContext`, and — after osearch actually runs — sets the `osearch_marker` + sentinel (a cooldown skip / timeout kill sets neither, so the gate stays closed) |
+| `auto-osearch-on-prompt.sh` | UserPromptSubmit | **Proactive**. On prompts containing identity / history / status / question keywords, auto-runs `crs osearch --for-prompt <prompt>` (plain `osearch` on a crs without that flag), injects top hits as `additionalContext`, and — after osearch actually runs — sets the `osearch_marker` + sentinel (a cooldown skip / timeout kill sets neither, so the gate stays closed) |
 
 **Three-tier query hierarchy** (from `references/discipline-layer.md`):
 

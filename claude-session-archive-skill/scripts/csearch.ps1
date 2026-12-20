@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   csearch — FTS5 lexical search over Claude session archive.
 
