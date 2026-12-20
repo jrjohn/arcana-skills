@@ -23,6 +23,31 @@ RUN mkdir -p /usr/local/lib/docker/cli-plugins \
     && chmod +x /usr/local/lib/docker/cli-plugins/docker-compose \
     && docker compose version
 
+# ── 3A-1 牆(2026-12-11):AI 工作階段以 claude-agent 跑,不是 root ─────────────────────
+# server.py 本身仍是 root(它要用主機 docker.sock 起 runner / 拋棄式堆疊、要設防火牆);
+# 只有它叫起來的 `claude -p` 與 PR 自帶的腳本(scenario-autofill.py、scenario-matrix.py)
+# 會經 setpriv 降成 claude-agent(uid 1001,基底映像就有)。AGENT_WALL=1 才啟用,見 server.py「3A-1 牆」。
+#
+#  - iptables:容器內依 uid 擋 claude-agent 連私網 / 主機 / 主堆疊(要 compose 給 NET_ADMIN)。
+#  - claude-sim 群組:autofill 那一支以它為主群組,臨時放行規則只認它,不會順便放行同時在跑的別的 AI 工作階段。
+#  - /home/claude-agent:claude-agent 原本的 HOME 是 /root(700,進不去)。
+#  - /etc/gitconfig:
+#      safe.directory=*  root 與 claude-agent 會輪流碰同一份 checkout,沒有它 git 會以
+#                        「dubious ownership」拒絕(誰擁有檔案取決於誰最後寫)。
+#      credential helper 從**呼叫者自己的** GH_TOKEN 給 github 帳密。clone 網址因此不再嵌 token
+#                        —— 以前 token 寫在每份 checkout 的 .git/config 裡,AI 讀得到。
+#                        root(server)有 GH_TOKEN;claude-agent 的環境沒有(白名單),helper 給不出東西。
+RUN apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends iptables >/dev/null \
+    && rm -rf /var/lib/apt/lists/* \
+    && /usr/sbin/iptables --version \
+    && /usr/sbin/groupadd -f -g 1002 claude-sim \
+    && mkdir -p /home/claude-agent && /usr/sbin/usermod -d /home/claude-agent claude-agent \
+    && chown claude-agent:claude-agent /home/claude-agent && chmod 700 /home/claude-agent \
+    && git config --system safe.directory '*' \
+    && git config --system credential.https://github.com.helper \
+       '!f() { test "$1" = get && test -n "$GH_TOKEN" && printf "username=x-access-token\npassword=%s\n" "$GH_TOKEN"; }; f'
+
 # server.py only needs python3 (already present in the agent image).
 # flow-sim binary (linux) for S3b in-pipeline scenario auto-fill — the agent runs the divergence
 # proof itself. Built separately (cargo build --bin flow-sim in a linux rust container) and copied
@@ -37,7 +62,12 @@ RUN chmod +x /usr/local/bin/flow-sim
 # rather than a rule someone has to keep remembering.
 # Rebuild: docker run --rm -v ~/claude-archive/crs:/src -w /src -e CARGO_TARGET_DIR=/t \
 #   rust:1-slim-bookworm cargo build --release   (note: no --features pg-backend)
-COPY bin/crs-sqlite /root/bin/crs-sqlite
+#
+# 放在 /usr/local/bin:AI 節點被指示自己跑它查專案記憶,而 claude-agent 進不了 /root(700)。
+# /root/bin/crs-sqlite 留一個連結,舊的 PROJECT_MEM_CRS 設定照樣能用(server 會在牆內換成這一份)。
+COPY bin/crs-sqlite /usr/local/bin/crs-sqlite
+RUN chmod 755 /usr/local/bin/crs-sqlite && mkdir -p /root/bin \
+    && ln -sf /usr/local/bin/crs-sqlite /root/bin/crs-sqlite
 
 COPY server.py /usr/local/bin/agent-task-node.py
 

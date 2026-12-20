@@ -762,9 +762,8 @@ def _required_cells(payload, workdir):
     if not workdir or not os.path.isfile(script):
         return {}
     prof = _load_profile(payload).get("flow", {})
-    env = dict(os.environ)
-    env["SM_CODE_ROOT"] = workdir
-    env["SCENARIO_JSON"] = "1"
+    # 3A-1:scenario-matrix.py 是 checkout 裡的檔案(AI 改得到),牆開著時以 claude-agent、白名單環境跑。
+    env = {"SM_CODE_ROOT": workdir, "SCENARIO_JSON": "1"}
     # 不再傳 SCENARIO_PROFILE:那是**單選**,而單選表達不了「哪條流程用哪本規則書」。
     # 傳了反而更糟 —— scenario-matrix 看到它就切進單一規則書的直呼模式,整個 per-project
     # 解析(認領、排除、無人認領即 notRun)被繞過,而報告看起來一模一樣。
@@ -774,8 +773,7 @@ def _required_cells(payload, workdir):
         if v:
             env[k] = str(v)
     try:
-        r = subprocess.run(["python3", script], capture_output=True, text=True,
-                           timeout=120, env=env, cwd=workdir)
+        r = _wall_run(["python3", script], extra_env=env, cwd=workdir, timeout=120)
         return (json.loads(r.stdout or "{}") or {}).get("cellsRequired", {}) or {}
     except Exception as e:
         print("[agent-task-node] required-cells unavailable: %s" % e, flush=True)
@@ -848,8 +846,7 @@ def _flow_inventory(payload, workdir):
     script = os.path.join(workdir or "", "scripts/scenario-matrix.py")
     uncovered = {}
     try:
-        env = dict(os.environ)
-        env.update({"SM_CODE_ROOT": workdir, "SCENARIO_JSON": "1"})
+        env = {"SM_CODE_ROOT": workdir, "SCENARIO_JSON": "1"}   # 3A-1:同 _required_cells,走 _wall_run
         # 不再傳 SCENARIO_PROFILE:那是**單選**,而單選表達不了「哪條流程用哪本規則書」。
         # 傳了反而更糟 —— scenario-matrix 看到它就切進單一規則書的直呼模式,整個 per-project
         # 解析(認領、排除、無人認領即 notRun)被繞過,而報告看起來一模一樣。
@@ -858,8 +855,7 @@ def _flow_inventory(payload, workdir):
                      ("SM_SIM_DIR", prof.get("scenarioDir"))):
             if v:
                 env[k] = str(v)
-        r = subprocess.run(["python3", script], capture_output=True, text=True,
-                           timeout=120, env=env, cwd=workdir)
+        r = _wall_run(["python3", script], extra_env=env, cwd=workdir, timeout=120)
         uncovered = (json.loads(r.stdout or "{}") or {}).get("uncovered", {}) or {}
     except Exception:
         uncovered = {}
@@ -1554,7 +1550,7 @@ def _rebuild_runner_from_base(img, repo, base, src="dashboard/e2e",
     """用 base 的 src 重建共用測試映像。回 (ok, 說明)。一次只建一個。"""
     with _RUNNER_REBUILD_LOCK:
         tmp = tempfile.mkdtemp(prefix="runner-src-", dir=WORK_ROOT if os.path.isdir(WORK_ROOT) else None)
-        url = "https://x-access-token:%s@github.com/%s" % (os.environ.get("GH_TOKEN", ""), repo)
+        url = _gh_url(repo)          # 3A-1:不嵌 token,認證走 credential helper
         try:
             c = subprocess.run(["git", "clone", "--depth", "1", "--branch", base,
                                 "--filter=blob:none", "--sparse", url, tmp],
@@ -2543,7 +2539,7 @@ def _write_workspace_claude_md(root, payload):
         "**沒有 hook 擋你,這條靠自律** —— 所以代價落在後面,而且是整條流水線在付:\n"
         "你會重新發現已經被發現過的事、重新提出上一輪已經被否決的設計,而**下游看不出那是重做**。\n"
         "被否決過的東西再送一次會再被否決一次,那一輪的成本沒有人回收得了。\n"
-        % (env, PROJECT_MEM_CRS, env, PROJECT_MEM_CRS))
+        % (env, _crs_for_ai(), env, _crs_for_ai()))
     try:
         with open(os.path.join(root, "CLAUDE.md"), "w", encoding="utf-8") as f:
             f.write(body)
@@ -2858,8 +2854,7 @@ def _ensure_checkout(payload):
         print("[agent-task-node] inherited checkout is %s, need %s — re-cloning"
               % (have or "(no origin)", repo), flush=True)
     base = str(_pv(payload, "base", "main")).strip()
-    token = os.environ.get("GH_TOKEN", "")
-    url = "https://x-access-token:%s@github.com/%s" % (token, repo)
+    url = _gh_url(repo)              # 3A-1:不嵌 token(這份 checkout 之後交給 AI)
     shutil.rmtree(wd, ignore_errors=True)
     if os.path.exists(wd):
         # An inherited tree descends from a frozen one (`chmod -R a-w`), so the first pass
@@ -3057,6 +3052,584 @@ def _result_event(stdout):
     return env
 
 
+# ══ 3A-1 牆:AI 工作階段關進牆內(2026-12-11)═══════════════════════════════════════════
+#
+# 以前每個 `claude -p` 都是 root、繼承 server 整份環境變數(GH_TOKEN、ARCHIVE_PG、UIUX_AUDIT_PASS、
+# SONARQUBE_TOKEN…)、拿著主機 docker.sock、連得到主堆疊每一個埠與 Mac 區網。PR 自帶的
+# scenario-autofill.py / scenario-matrix.py 也一樣。AGENT_WALL=1 時改成:
+#
+#   1. 身分:經 setpriv 降成 claude-agent(uid 1001),capability 全清、no_new_privs。
+#      主機 docker.sock(root:root 660)、/root(700)都碰不到。
+#   2. 環境:**白名單**(_WALL_ENV_KEEP)。黑名單漏掉一個新祕密就是洩漏;白名單漏掉一個,只是某個
+#      工具少一個設定,而且會當場壞給人看。GitHub:server 的 GH_TOKEN(能推、能合)一律不給;
+#      AGENT_CLAUDE_GH_TOKEN 有設才當 GH_TOKEN 給 —— 建議唯讀,PmReview / RootCause / Merge /
+#      implement 都會跑 `gh pr diff/view/checks`(12-04~11 的 console 實測)。
+#   3. 網路:容器內 iptables 依 uid(_wall_rules)。私網、主機、Mac 區網一律拒;放行 DNS、本容器的
+#      loopback(AI 自己起的 ng test / cargo test 伺服器;本容器 :8090 改由 _wall_gate 依對端 uid
+#      只放 /task/consult)、AI 自己的 docker(agent-dind)、Ollama(專案記憶)、公網 443。
+#   4. docker:DOCKER_HOST 指向 agent-dind 的 socket —— 另一台 dockerd,看不到任何 aaf-* 容器。
+#
+# 失敗就關:AGENT_WALL=1 而規則沒立起來 → 不開 AI 工作階段(RuntimeError 說原因),/healthz 回 503。
+# 開關放在 compose,跟 NET_ADMIN、agent-dind 在同一處給 —— 映像單獨更新不會讓 AI 節點全停,
+# 而 compose 一旦說要牆,就不會靜靜地沒有牆。
+#
+# 不擋的(寫在 PR 裡):root 在本容器另開的 loopback 服務(目前只有 :8090);/work 是 Docker Desktop
+# 的 fakeowner 掛載,檔案權限不生效 —— AI 讀寫得到每個實例的工作目錄(所以 token 不能放在那裡,
+# 見 _gh_url / _wall_scrub_remote)。
+import contextlib as _ctx
+import grp as _grp
+import pwd as _pwd
+import socket as _socket
+import struct as _struct
+from urllib.parse import urlparse as _urlparse
+
+WALL_ON = os.environ.get("AGENT_WALL", "0") == "1"
+WALL_USER = os.environ.get("AGENT_WALL_USER", "claude-agent")
+WALL_SIM_GROUP = os.environ.get("AGENT_WALL_SIM_GROUP", "claude-sim")
+WALL_HOME = os.environ.get("AGENT_WALL_HOME", "/home/claude-agent")
+WALL_DIND_SOCK = os.environ.get("AGENT_DIND_SOCK", "/var/run/agent-dind/docker.sock")
+WALL_DIND_HOST = os.environ.get("AGENT_DIND_HOST", "agent-dind")
+_IPT = os.environ.get("AGENT_WALL_IPTABLES", "/usr/sbin/iptables")
+_IPT6 = os.environ.get("AGENT_WALL_IP6TABLES", "/usr/sbin/ip6tables")
+_SETPRIV = shutil.which("setpriv") or "/usr/bin/setpriv"
+_WALL_CHAIN, _WALL_DYN, _WALL_TMP, _WALL_CHAIN6 = "AGENT_WALL", "AGENT_WALL_DYN", "AGENT_WALL_TMP", "AGENT_WALL6"
+# 與 dind/dind-wall.sh 的 PRIV 同一份(自檢比對兩邊)。
+_WALL_PRIVATE = ("0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+                 "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/3")
+# AI 工作階段拿得到的環境變數 —— 只有這些,外加 _wall_env 自己設的 HOME/USER/DOCKER_HOST 與呼叫端明給的。
+_WALL_ENV_KEEP = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM",
+                  "CLAUDE_CODE_OAUTH_TOKEN",
+                  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+                  "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE")
+# AI(claude-agent)打本機 :8090 時只收這些動詞。consult = 「找 PM 商量」(consult_brief 教它用 curl 打)。
+_WALL_AI_TASKS = ("consult",)
+_WALL_STATE = {"required": WALL_ON, "up": False, "reason": "尚未設定", "dynamic": [], "dindSideIps": []}
+_WALL_LOCK = threading.Lock()
+
+
+def _wall_ids():
+    """(uid, gid, sim_gid)。映像裡沒有這些帳號時(CI 上的自檢)退回預設數字。"""
+    try:
+        pw = _pwd.getpwnam(WALL_USER)
+        uid, gid = pw.pw_uid, pw.pw_gid
+    except KeyError:
+        uid = gid = int(os.environ.get("AGENT_WALL_UID", "1001"))
+    try:
+        sim = _grp.getgrnam(WALL_SIM_GROUP).gr_gid
+    except KeyError:
+        sim = int(os.environ.get("AGENT_WALL_SIM_GID", "1002"))
+    return uid, gid, sim
+
+
+def _wall_rules():
+    """AGENT_WALL chain 的規則(iptables 參數,不含 `-A AGENT_WALL`)。**順序就是語意**:
+    放行在前、私網拒絕其次、公網只開 443、其餘拒絕。純函式,自檢直接比對。"""
+    r = [
+        ["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"],
+        # docker 內建 DNS:127.0.0.11:53 先被 nat 表 DNAT 到隨機埠才到這裡,所以比位址、不比埠。
+        ["-d", "127.0.0.11/32", "-j", "ACCEPT"],
+        # 本容器自己(連自己 eth0 的 IP,核心也走 lo)。AI 自己起的 ng test / karma、cargo test 的
+        # 127.0.0.1:0、本機預覽都要它。root 在本容器的服務只有 :8090,由 _wall_gate 依對端 uid 把關。
+        ["-o", "lo", "-j", "ACCEPT"],
+        ["-j", _WALL_TMP],      # autofill 期間的臨時放行(只認 claude-sim 群組),見 _wall_allow
+        ["-j", _WALL_DYN],      # agent-dind / Ollama / AGENT_WALL_ALLOW:位址會變,另一條 chain 重寫
+    ]
+    r += [["-d", n, "-j", "REJECT"] for n in _WALL_PRIVATE]
+    r += [["-p", "tcp", "--dport", "443", "-j", "ACCEPT"],
+          ["-j", "REJECT"]]
+    return r
+
+
+def _ipt(args, v6=False, check=True):
+    p = subprocess.run([_IPT6 if v6 else _IPT, "-w", "5"] + list(args),
+                       capture_output=True, text=True, timeout=30)
+    if check and p.returncode != 0:
+        raise RuntimeError("%s %s → %s" % ("ip6tables" if v6 else "iptables", " ".join(args),
+                                          (p.stderr or p.stdout).strip()[-200:]))
+    return p
+
+
+def _host_port(url):
+    """URL → (host, port)。沒寫埠就用 scheme 的預設。"""
+    u = _urlparse(url if "://" in str(url) else "http://" + str(url))
+    try:
+        port = u.port
+    except ValueError:
+        port = None
+    return u.hostname, port or (443 if u.scheme == "https" else 80)
+
+
+def _wall_resolve(host):
+    try:
+        return _socket.gethostbyname(host) if host else None
+    except OSError:
+        return None
+
+
+def _wall_dynamic_targets():
+    """[(ip, port 或 None, 為什麼)]。解析不到就不放 —— 安全的那一邊。"""
+    out = []
+    if os.path.exists(WALL_DIND_SOCK):
+        ip = _wall_resolve(WALL_DIND_HOST)
+        if ip:
+            out.append((ip, None, "agent-dind(AI 自己 docker 的發佈埠)"))
+    if os.environ.get("PROJECT_MEMORY", "0") == "1":
+        h, p = _host_port(os.environ.get("PROJECT_MEM_OLLAMA", "http://host.docker.internal:11434/api/embed"))
+        ip = _wall_resolve(h)
+        if ip:
+            out.append((ip, p, "ollama(專案記憶 vsearch)"))
+    # 刻意放行的其他服務(例如 Jenkins / Sonar 的唯讀查詢),逗號分隔的 host:port。預設沒有。
+    for item in (os.environ.get("AGENT_WALL_ALLOW") or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        h, p = _host_port(item)
+        ip = _wall_resolve(h)
+        if ip:
+            out.append((ip, p, "AGENT_WALL_ALLOW " + item))
+    return out
+
+
+def _wall_refresh_dynamic():
+    """重寫 AGENT_WALL_DYN(agent-dind 重啟會換 IP)。回目前的放行清單。"""
+    targets = _wall_dynamic_targets()
+    with _WALL_LOCK:
+        _ipt(["-F", _WALL_DYN])
+        for ip, port, _why in targets:
+            rule = ["-d", ip + "/32"] + (["-p", "tcp", "--dport", str(port)] if port else []) + ["-j", "ACCEPT"]
+            _ipt(["-A", _WALL_DYN] + rule)
+    _WALL_STATE["dynamic"] = ["%s%s %s" % (ip, ":%s" % port if port else "", why) for ip, port, why in targets]
+    # agent 在 AI docker 網路上的位址:從那邊進來的請求 _wall_gate 一律不收。
+    side = []
+    for ip, port, why in targets:
+        if why.startswith("agent-dind"):
+            try:
+                s = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+                s.connect((ip, 9))
+                side.append(s.getsockname()[0])
+                s.close()
+            except OSError:
+                pass
+    _WALL_STATE["dindSideIps"] = side
+    return targets
+
+
+def _wall_jump(uid):
+    return ["OUTPUT", "-m", "owner", "--uid-owner", str(uid), "-j", _WALL_CHAIN]
+
+
+def _wall_has_ipv6():
+    """容器有沒有 lo 以外、非 link-local 的 IPv6 位址。"""
+    try:
+        with open("/proc/net/if_inet6") as f:
+            return any(len(p) >= 6 and p[5] != "lo" and not p[0].startswith("fe80")
+                       for p in (line.split() for line in f))
+    except OSError:
+        return False
+
+
+def _wall_verify(uid):
+    """讀回來驗 —— 「指令沒報錯」不等於「規則在」。"""
+    r = _ipt(["-S", _WALL_CHAIN], check=False)
+    have = [l for l in (r.stdout or "").splitlines() if l.startswith("-A %s " % _WALL_CHAIN)]
+    want = len(_wall_rules())
+    if len(have) != want:
+        return False, "AGENT_WALL 讀回 %d 條規則,應有 %d 條" % (len(have), want)
+    if _ipt(["-C"] + _wall_jump(uid), check=False).returncode != 0:
+        return False, "OUTPUT 沒有把 uid %d 接到 AGENT_WALL" % uid
+    return True, "%d 條規則;uid %d 的對外連線都先過 AGENT_WALL" % (want, uid)
+
+
+def _wall_setup():
+    """啟動時立牆(server 是 root)。回 (ok, 說明),同時寫進 _WALL_STATE。"""
+    if not WALL_ON:
+        _WALL_STATE.update(up=False, reason="AGENT_WALL 未設 —— 牆關著,AI 工作階段照舊以 root 跑")
+        return False, _WALL_STATE["reason"]
+    uid, _, _ = _wall_ids()
+    try:
+        if os.geteuid() != 0:
+            raise RuntimeError("server 不是 root,設不了防火牆")
+        if not os.path.exists(_SETPRIV):
+            raise RuntimeError("映像裡沒有 setpriv,降不了身分")
+        with _WALL_LOCK:
+            for c in (_WALL_CHAIN, _WALL_DYN, _WALL_TMP):
+                _ipt(["-N", c], check=False)
+                _ipt(["-F", c])
+            for rule in _wall_rules():
+                _ipt(["-A", _WALL_CHAIN] + rule)
+            if _ipt(["-C"] + _wall_jump(uid), check=False).returncode != 0:
+                _ipt(["-I"] + _wall_jump(uid))
+        # IPv6:有位址就整個擋(只留回應與 lo);沒有位址時 ip6tables 失敗不算破洞。
+        try:
+            _ipt(["-N", _WALL_CHAIN6], v6=True, check=False)
+            _ipt(["-F", _WALL_CHAIN6], v6=True)
+            for rule in (["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"],
+                         ["-o", "lo", "-j", "ACCEPT"], ["-j", "REJECT"]):
+                _ipt(["-A", _WALL_CHAIN6] + rule, v6=True)
+            j6 = ["OUTPUT", "-m", "owner", "--uid-owner", str(uid), "-j", _WALL_CHAIN6]
+            if _ipt(["-C"] + j6, v6=True, check=False).returncode != 0:
+                _ipt(["-I"] + j6, v6=True)
+            v6 = "擋"
+        except Exception as e:
+            if _wall_has_ipv6():
+                raise RuntimeError("容器有 IPv6 位址,但 ip6tables 規則加不上去:%s" % e)
+            v6 = "容器沒有 IPv6"
+        _wall_refresh_dynamic()
+        ok, why = _wall_verify(uid)
+        if not ok:
+            raise RuntimeError(why)
+        _WALL_STATE.update(up=True, reason="%s;IPv6:%s" % (why, v6), since=time.strftime("%Y-%m-%dT%H:%M:%S"))
+    except Exception as e:
+        _WALL_STATE.update(up=False, reason=str(e))
+    # 檔案面:以前的 checkout 在 .git/config 嵌著 token,AI 讀得到 /work 裡的每一份(fakeowner 掛載不擋權限)。
+    try:
+        n = _wall_scrub_all()
+        _WALL_STATE["scrubbedRemotes"] = n
+    except Exception as e:
+        print("[agent-task-node] wall: 清 checkout 裡的 token 失敗:%s" % e, flush=True)
+    print("[agent-task-node] wall: %s —— %s" % ("✓ 立起" if _WALL_STATE["up"] else "✗ 沒立起來",
+                                               _WALL_STATE["reason"]), flush=True)
+    return _WALL_STATE["up"], _WALL_STATE["reason"]
+
+
+_WALL_LAST_REFRESH = [0.0]
+
+
+def _wall_check():
+    """每次開 AI 工作階段前問一次。回 (ok, 原因)。牆關著時一律 (True, "off")。"""
+    if not WALL_ON:
+        return True, "off"
+    if not _WALL_STATE.get("up"):
+        return False, _WALL_STATE.get("reason") or "牆沒立起來"
+    uid, _, _ = _wall_ids()
+    if _ipt(["-C"] + _wall_jump(uid), check=False).returncode != 0:
+        _WALL_STATE.update(up=False, reason="AGENT_WALL 的掛鉤不見了(有人清了 iptables?)")
+        return False, _WALL_STATE["reason"]
+    if time.time() - _WALL_LAST_REFRESH[0] > 60:
+        _WALL_LAST_REFRESH[0] = time.time()
+        try:
+            _wall_refresh_dynamic()
+        except Exception as e:
+            print("[agent-task-node] wall: 動態放行更新失敗(維持舊的):%s" % e, flush=True)
+    return True, ""
+
+
+def _wall_env(extra=None):
+    """AI 工作階段的環境:白名單 + HOME/USER + DOCKER_HOST(AI 自己的 docker)+ 呼叫端明給的。"""
+    env = {k: os.environ[k] for k in _WALL_ENV_KEEP if os.environ.get(k)}
+    env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+    env["HOME"] = WALL_HOME
+    env["USER"] = env["LOGNAME"] = WALL_USER
+    gh = os.environ.get("AGENT_CLAUDE_GH_TOKEN", "")
+    if gh:
+        env["GH_TOKEN"] = gh            # 給 AI 的那一把(建議唯讀),不是 server 的 GH_TOKEN
+    if os.path.exists(WALL_DIND_SOCK):
+        env["DOCKER_HOST"] = "unix://" + WALL_DIND_SOCK
+    for k, v in (extra or {}).items():
+        if v is not None:
+            env[k] = str(v)
+    return env
+
+
+def _wall_argv(argv, sim=False):
+    """在 argv 前面接 setpriv:降成 claude-agent、capability 全清、no_new_privs。
+    sim=True(autofill)時主群組是 claude-sim —— _wall_allow 的臨時放行只認它。"""
+    uid, gid, simgid = _wall_ids()
+    groups = ["--regid", str(simgid), "--groups", str(gid)] if sim else ["--regid", str(gid), "--clear-groups"]
+    return ([_SETPRIV, "--reuid", str(uid)] + groups
+            + ["--inh-caps=-all", "--bounding-set=-all", "--no-new-privs", "--"] + list(argv))
+
+
+def _wall_fakeowner(path):
+    """這個路徑所在的掛載是不是 Docker Desktop 的 fakeowner —— 那裡檔案權限不生效,chown 沒有意義。"""
+    best, fstype = "", ""
+    try:
+        with open("/proc/mounts") as f:
+            for line in f:
+                p = line.split()
+                if len(p) < 3:
+                    continue
+                mnt = p[1].replace("\\040", " ")
+                if (path == mnt or path.startswith(mnt.rstrip("/") + "/")) and len(mnt) >= len(best):
+                    best, fstype = mnt, p[2]
+    except OSError:
+        return False
+    return fstype == "fakeowner"
+
+
+_URL_USERINFO = re.compile(r"(\bhttps?://)[^/\s@]+@")
+
+
+def _wall_scrub_remote(path):
+    """checkout 的 .git/config 若有嵌帳密的網址,改成不帶帳密的。回 True = 有改。
+    root 自己的 git 之後改由 /etc/gitconfig 的 credential helper 取 GH_TOKEN,照樣推得動。"""
+    cfg = os.path.join(path, ".git", "config")
+    try:
+        with open(cfg, encoding="utf-8") as f:
+            s = f.read()
+    except OSError:
+        return False
+    t = _URL_USERINFO.sub(r"\1", s)
+    if t == s:
+        return False
+    tmp = cfg + ".wall-tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(t)
+    os.replace(tmp, cfg)
+    return True
+
+
+def _wall_scrub_all():
+    """啟動時掃一次 WORK_ROOT 下三層內的 checkout(3A-1 之前 clone 的都嵌著 token)。"""
+    n = 0
+    if not os.path.isdir(WORK_ROOT):
+        return 0
+    for top in os.listdir(WORK_ROOT):
+        a = os.path.join(WORK_ROOT, top)
+        if not os.path.isdir(a):
+            continue
+        cands = [a] + [os.path.join(a, b) for b in _safe_listdir(a)]
+        cands += [os.path.join(c, d) for c in cands[1:] for d in _safe_listdir(c)]
+        for c in cands:
+            if os.path.isdir(os.path.join(c, ".git")) and _wall_scrub_remote(c):
+                n += 1
+    return n
+
+
+def _safe_listdir(p):
+    try:
+        return [x for x in os.listdir(p) if os.path.isdir(os.path.join(p, x)) and x != ".git"]
+    except OSError:
+        return []
+
+
+def _wall_memdb_perms():
+    """專案記憶的 session.db:AI 被指示自己用 crs-sqlite 查,而 WAL 模式的 sqlite 連「讀」都要能寫 -shm。
+    root 擁有、644 → claude-agent 一律 `attempt to write a readonly database`(實測)。
+    給 claude-agent 群組讀寫;-wal / -shm 由 sqlite 照主檔權限建立。整顆重建的新檔要再給一次,
+    所以每次開工都看一次(只有幾個檔)。"""
+    root = os.environ.get("PROJECT_MEM_DB_ROOT", "")
+    if os.environ.get("PROJECT_MEMORY", "0") != "1" or not root or not os.path.isdir(root):
+        return
+    _, gid, _ = _wall_ids()
+    for d, dirs, files in os.walk(root):
+        if d.count(os.sep) - root.count(os.sep) > 2:
+            dirs[:] = []
+            continue
+        for p, extra in [(d, 0o2070)] + [(os.path.join(d, f), 0o060) for f in files]:
+            try:
+                st = os.stat(p)
+                if st.st_gid != gid:
+                    os.chown(p, -1, gid)
+                if (st.st_mode & extra) != extra:
+                    os.chmod(p, (st.st_mode | extra) & 0o7777)
+            except OSError:
+                pass
+
+
+_WALL_CHOWN_ROOTS = ("/tmp/",)
+
+
+def _wall_prepare(paths):
+    """AI 要碰的目錄:remote 去掉 token、交給 claude-agent(只在權限真的生效的掛載上,而且只動
+    /tmp 底下或 WORK_ROOT 底下的 —— 絕不 chown 系統目錄)、專案記憶給群組讀寫。"""
+    uid, gid, _ = _wall_ids()
+    roots = _WALL_CHOWN_ROOTS + (WORK_ROOT.rstrip("/") + "/", WALL_HOME.rstrip("/") + "/")
+    for p in paths:
+        if not p or not os.path.isdir(p):
+            continue
+        p = os.path.realpath(p)
+        _wall_scrub_remote(p)
+        if not any((p + "/").startswith(r) for r in roots) or _wall_fakeowner(p):
+            continue
+        anyroot = subprocess.run(["find", p, "-xdev", "!", "-uid", str(uid), "-print", "-quit"],
+                                 capture_output=True, text=True, timeout=120)
+        if (anyroot.stdout or "").strip():
+            subprocess.run(["chown", "-R", "%d:%d" % (uid, gid), p], capture_output=True, timeout=600)
+    _wall_memdb_perms()
+
+
+def _wall_default_config():
+    """沒有 _piid 的 AI 呼叫(對話、表單助手、設計器)以前用 /root/.claude;claude-agent 進不去。
+    放在 WORK_ROOT(主機上看得到、重建容器不會丟),只放 .claude.json 與憑證 —— **不**放
+    _AGENT_SETTINGS:那些呼叫以前沒有 Bash 的放行規則,牆不該順手多給。"""
+    cfg = os.path.join(WORK_ROOT, "_claude-agent", ".claude")
+    try:
+        os.makedirs(cfg, exist_ok=True)
+        j = os.path.join(cfg, ".claude.json")
+        if not os.path.exists(j):
+            with open(j, "w") as f:
+                f.write("{}")
+        creds = os.path.join(cfg, ".credentials.json")
+        if not os.path.exists(creds) and os.path.exists("/root/.claude/.credentials.json"):
+            shutil.copy("/root/.claude/.credentials.json", creds)
+        return cfg
+    except OSError:
+        return None
+
+
+def _wall_peer_uid(client, proc_tcp="/proc/net/tcp"):
+    """loopback 連線的對端是哪個 uid(查 /proc/net/tcp 裡「本地位址 = 對端位址」的那個 socket)。
+    不是本容器發起的連線查不到 → None。"""
+    try:
+        ip, port = client[0], int(client[1])
+        key = "%08X:%04X" % (_struct.unpack("=I", _socket.inet_aton(ip))[0], port)
+        with open(proc_tcp) as f:
+            lines = f.read().splitlines()[1:]
+    except (OSError, ValueError, TypeError, IndexError, _struct.error):
+        return None
+    for line in lines:
+        f = line.split()
+        if len(f) > 7 and f[1] == key:
+            try:
+                return int(f[7])
+            except ValueError:
+                return None
+    return None
+
+
+def _wall_gate(client, local, method, task=None):
+    """:8090 沒有認證,而 AI 為了「找 PM 商量」要能打它。這裡依**對端身分**分權:
+    AI(claude-agent)只能 POST /task/consult;其他動詞會以 root + 完整環境做事(開 PR、建映像、
+    起堆疊),一律不收。AI 自己 docker 網路那一側進來的請求整個不收。回 None = 放行,否則回原因。"""
+    if not WALL_ON:
+        return None
+    if local and local in (_WALL_STATE.get("dindSideIps") or ()):
+        return "來自 AI 自己 docker 網路的請求一律不收"
+    if method != "POST":
+        return None
+    uid = _wall_peer_uid(client)
+    if uid is None:
+        is_local = str(client[0]).startswith("127.") or (local and client[0] == local)
+        return "本容器發起、卻查不到對端身分的請求不收" if is_local else None
+    if uid == _wall_ids()[0] and task not in _WALL_AI_TASKS:
+        return "AI 工作階段只能呼叫 %s,不能呼叫 %s" % ("/".join(_WALL_AI_TASKS), task)
+    return None
+
+
+@_ctx.contextmanager
+def _wall_allow(urls):
+    """這段期間只讓 claude-sim 群組(autofill 那一支,_wall_argv(sim=True))連到這幾個 ip:port;
+    結束一定撤掉。同時在跑的其他 AI 工作階段(群組是 claude-agent)不受影響。"""
+    if not WALL_ON:
+        yield []
+        return
+    _, _, sim = _wall_ids()
+    rules, shown = [], []
+    for u in urls:
+        h, p = _host_port(u)
+        ip = _wall_resolve(h)
+        if ip and p:
+            rules.append(["-d", ip + "/32", "-p", "tcp", "--dport", str(p),
+                          "-m", "owner", "--gid-owner", str(sim), "-j", "ACCEPT"])
+            shown.append("%s:%s(%s)" % (ip, p, h))
+    added = []
+    with _WALL_LOCK:
+        for r in rules:
+            if _ipt(["-A", _WALL_TMP] + r, check=False).returncode == 0:
+                added.append(r)
+    try:
+        yield shown
+    finally:
+        with _WALL_LOCK:
+            for r in added:
+                _ipt(["-D", _WALL_TMP] + r, check=False)
+
+
+def _wall_run(argv, extra_env=None, cwd=None, timeout=120, allow_urls=(), sim=False):
+    """跑一支**不信任**的程式(PR 自帶的腳本):牆開著就以 claude-agent、白名單環境跑;
+    牆關著照舊(root、完整環境)。牆該開卻沒立起來 → 不跑,回 returncode 97 並說原因。"""
+    if not WALL_ON:
+        env = dict(os.environ)
+        env.update({k: str(v) for k, v in (extra_env or {}).items() if v is not None})
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env, cwd=cwd)
+    ok, why = _wall_check()
+    if not ok:
+        return subprocess.CompletedProcess(argv, 97, "", "牆沒立起來,不跑:%s" % why)
+    _wall_prepare([cwd] if cwd else [])
+    env = _wall_env(extra_env)
+    env.setdefault("CLAUDE_CONFIG_DIR", _wall_default_config() or "")
+    with _wall_allow(allow_urls):
+        return subprocess.run(_wall_argv(argv, sim=sim), capture_output=True, text=True,
+                              timeout=timeout, env=env, cwd=cwd or WALL_HOME)
+
+
+def _dind_preload():
+    """把 AGENT_DIND_PRELOAD 列的映像(逗號分隔)從主機 dockerd 複製進 agent-dind。
+
+    AI 用過主機上本機建的映像(`localhost:5000/arcana/rust-coverage:latest`:arcana-cloud-rust 的
+    docker-compose.coverage.yml 建在主機 dockerd 上,不在任何 registry —— Mac 的 :5000 是 AirPlay);
+    agent-dind 是另一個映像庫,拉不到它。**不**讓 dind 跟主機共用映像庫、也不開通往主機的路:CI 跑覆蓋率
+    用的就是主機上這個名字的映像,AI 能改到它,就能借 CI 出牆。
+    改由 server(root)單向複製:主機上沒有就試著 pull(多半拉不到 → 記成「主機上沒有」,AI 照舊退回
+    `rust:1-bookworm`),內容跟 dind 裡相同就跳過。只在啟動時跑一次;背景執行,不擋啟動。
+    「相同」比的是 RootFS 層(未壓縮的 diff id),不是映像 ID:Docker Desktop 用 containerd 映像庫,
+    ID 是 index 的 digest;dind 用傳統映像庫,ID 是 config 的 digest —— 同一顆映像兩邊 ID 永遠不同
+    (2026-12-11 實測 alpine:3.20:主機 d9e853e8…、dind ab3fe4de…)。"""
+    want = [x.strip() for x in (os.environ.get("AGENT_DIND_PRELOAD") or "").split(",") if x.strip()]
+    if not (WALL_ON and want and os.path.exists(WALL_DIND_SOCK)):
+        return
+    dind = ["docker", "-H", "unix://" + WALL_DIND_SOCK]
+    done = {}
+    for img in want:
+        def iid(cmd):
+            r = subprocess.run(cmd + ["image", "inspect", "--format", "{{json .RootFS.Layers}}", img],
+                               capture_output=True, text=True, timeout=60)
+            return (r.stdout or "").strip() if r.returncode == 0 else ""
+        try:
+            host = iid(["docker"])
+            if not host:
+                subprocess.run(["docker", "pull", "-q", img], capture_output=True, text=True, timeout=1800)
+                host = iid(["docker"])
+            if not host:
+                done[img] = "主機上沒有、也拉不到"
+                continue
+            if iid(dind) == host:
+                done[img] = "已是同一版"
+                continue
+            save = subprocess.Popen(["docker", "save", img], stdout=subprocess.PIPE)
+            load = subprocess.run(dind + ["load", "-q"], stdin=save.stdout, capture_output=True,
+                                  text=True, timeout=3600)
+            save.stdout.close()
+            save.wait(timeout=60)
+            done[img] = "已複製" if load.returncode == 0 and iid(dind) == host else \
+                "複製失敗:" + (load.stderr or "")[-160:]
+        except Exception as e:  # noqa: BLE001
+            done[img] = "複製失敗:%s" % e
+    _WALL_STATE["preload"] = done
+    print("[agent-task-node] wall: agent-dind 預載 %s" % done, flush=True)
+
+
+def _wall_summary():
+    s = {"required": WALL_ON, "up": bool(_WALL_STATE.get("up")), "reason": _WALL_STATE.get("reason")}
+    if WALL_ON:
+        s["dynamic"] = _WALL_STATE.get("dynamic") or []
+        s["scrubbedRemotes"] = _WALL_STATE.get("scrubbedRemotes", 0)
+        if "preload" in _WALL_STATE:
+            s["dindPreload"] = _WALL_STATE["preload"]
+        try:
+            with open(os.path.join(os.path.dirname(WALL_DIND_SOCK), "wall.json")) as f:
+                s["dind"] = json.load(f)
+        except (OSError, ValueError):
+            s["dind"] = {"up": False, "reason": "沒有 agent-dind(AI 沒有 docker 可用)"}
+    return s
+
+
+def _gh_url(repo):
+    """github clone 網址,**不嵌 token**。認證交給 /etc/gitconfig 的 credential helper(讀呼叫者自己的
+    GH_TOKEN)。嵌在網址裡的 token 會寫進 .git/config(AI 讀得到 /work 裡的每一份),也會出現在
+    `ps` 看得到的參數列。"""
+    return "https://github.com/%s" % repo
+
+
+def _crs_for_ai():
+    """要 AI 自己跑的專案記憶 binary 路徑。設定指在 /root 底下時,牆內的 AI 進不去 → 換成 /usr/local/bin 那份。"""
+    p = PROJECT_MEM_CRS
+    if WALL_ON and p.startswith("/root/") and os.path.exists("/usr/local/bin/crs-sqlite"):
+        return "/usr/local/bin/crs-sqlite"
+    return p
+
+
 def _invoke_claude_once(prompt, schema, payload, wall, cwd=None):
     """Core Claude invocation shared by the static-verb path (run_claude) and the
     control-inverted generic executor (run_claude_generic). `prompt` + `schema`
@@ -3088,10 +3661,22 @@ def _invoke_claude_once(prompt, schema, payload, wall, cwd=None):
     ws = _workspace(payload)
     if ws and cwd is None:
         cwd = ws
-    run_env = dict(os.environ)
     cfg_dir = _instance_claude_config(payload.get("_piid"))
-    if cfg_dir:
-        run_env["CLAUDE_CONFIG_DIR"] = cfg_dir
+    if WALL_ON:
+        # 3A-1:以 claude-agent、白名單環境跑;牆沒立起來就不開工(說原因,不靜靜退回 root)。
+        _ok, _why = _wall_check()
+        if not _ok:
+            raise RuntimeError("牆沒立起來,不開 AI 工作階段:%s" % _why)
+        cfg_dir = cfg_dir or _wall_default_config()
+        cwd = cwd or WALL_HOME          # server 的 cwd 是 /root(700),claude-agent 進不去
+        _wall_prepare([cwd, cfg_dir] + [d for d in (payload.get("add_dirs") or []) if isinstance(d, str)])
+        run_env = _wall_env({"CLAUDE_CONFIG_DIR": cfg_dir})
+        _argv = _wall_argv
+    else:
+        run_env = dict(os.environ)
+        if cfg_dir:
+            run_env["CLAUDE_CONFIG_DIR"] = cfg_dir
+        _argv = list
     if payload.get("skip_permissions"):
         run_env["IS_SANDBOX"] = "1"
     if console_path:
@@ -3126,7 +3711,7 @@ def _invoke_claude_once(prompt, schema, payload, wall, cwd=None):
         _pf.write(stdin_text)
         _pf.close()
         with open(console_path, "w") as cf, open(_pf.name, "r", encoding="utf-8") as _pin:
-            proc = subprocess.Popen(cmd, stdin=_pin, stdout=subprocess.PIPE,
+            proc = subprocess.Popen(_argv(cmd), stdin=_pin, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, text=True, cwd=cwd, env=run_env)
             # wall-clock kill: without it an abandoned run streams forever (a Fix
             # orphan ran 8h17m on 2026-06-04). fix gets 30 min for local build
@@ -3170,7 +3755,7 @@ def _invoke_claude_once(prompt, schema, payload, wall, cwd=None):
         cmd = [CLAUDE, "-p", "--json-schema", schema] + in_flags + out_flags + _resume(payload) + _skill_flags(payload) + _perm_flags(payload) + _dir_flags(payload)
         if _model_for(payload):
             cmd += ["--model", _model_for(payload)]
-        proc = subprocess.run(cmd, input=stdin_text, capture_output=True, text=True,
+        proc = subprocess.run(_argv(cmd), input=stdin_text, capture_output=True, text=True,
                               timeout=wall, cwd=cwd, env=run_env)
         if proc.returncode != 0:
             if _rate_limited(None, proc.stderr):
@@ -3727,7 +4312,7 @@ def _memory_brief(payload):
         "**怎麼讀回來的東西**:那是**過去的紀錄,不是現在的指令**。它可能已經過時 —— "
         "程式碼變了、決定被推翻了。查到之後**去樹裡驗證現況**再據以行動;與你手上的規格衝突時,"
         "規格優先,但把衝突說出來,不要默默選一邊。\n"
-        % (env, PROJECT_MEM_CRS, env, PROJECT_MEM_CRS))
+        % (env, _crs_for_ai(), env, _crs_for_ai()))
 
 
 def _with_memory(prompt, payload):
@@ -4443,7 +5028,7 @@ def publish_flow(payload):
     tmp = tempfile.mkdtemp(prefix="publish-%s-" % process_id)
     workdir = os.path.join(tmp, "repo")
     try:
-        clone_url = "https://x-access-token:%s@github.com/%s" % (token, PUBLISH_REPO)
+        clone_url = _gh_url(PUBLISH_REPO)
         c = subprocess.run(["git", "clone", "--depth", "1", clone_url, workdir],
                            capture_output=True, text=True, timeout=240)
         if c.returncode != 0:
@@ -5081,7 +5666,7 @@ def implement_flow(payload):
         # Inherited (copied) or cloned, it may sit on any ref and carry a previous run's
         # edits. Reset hard: a feature branch that quietly starts from someone else's
         # uncommitted work produces a diff nobody can account for.
-        clone_url = "https://x-access-token:%s@github.com/%s" % (token, repo)
+        clone_url = _gh_url(repo)    # 3A-1:不嵌 token;set-url 也順手把舊 checkout 的 token 洗掉
         if not os.path.isdir(os.path.join(workdir, ".git")):
             shutil.rmtree(workdir, ignore_errors=True)
             c = subprocess.run(
@@ -5633,7 +6218,6 @@ def _scenario_autofill(payload, stack=None):
     _, branch = _pr_url_and_branch(payload)
     if not (repo and branch):
         return {"ran": False, "reason": "no repo/branch"}
-    token = os.environ.get("GH_TOKEN", "")
     eng = "aaf-sim-autofill-" + (_safe_seg(payload.get("_piid")) or "adhoc")[:12]
     src = tempfile.mkdtemp(prefix="autofill-")
     filled, escalate = {}, []
@@ -5647,9 +6231,8 @@ def _scenario_autofill(payload, stack=None):
     in_stack = bool(stack and stack.get("ok"))
     joined = False
     try:
-        auth = ("x-access-token:%s@" % token) if token else ""
         c = subprocess.run(["git", "clone", "--depth", "1", "--branch", branch,
-                            "https://%sgithub.com/%s" % (auth, repo), src],
+                            _gh_url(repo), src],
                            capture_output=True, text=True, timeout=300)
         if c.returncode != 0:
             return {"ran": False, "reason": "clone failed: " + (c.stderr or "")[-160:]}
@@ -5664,8 +6247,9 @@ def _scenario_autofill(payload, stack=None):
             if j.returncode != 0:
                 return {"ran": False, "reason": "agent 接不上拋棄式網路:" + (j.stderr or "")[-160:]}
             joined = True
-            env = dict(os.environ)
-            env.update({
+            # 只給它要的那幾個鍵(_autofill_exec 牆開著時只加這些到白名單環境上)。
+            # 合併 3A-1 時抓到:這裡原本是 dict(os.environ) + update —— 牆開著也會把祕密全交出去。
+            env = {
                 "FLOW_SIM": flow_sim,
                 "SIM_ENGINE_URL": _DISPOSABLE["engine"],
                 "SIM_API_URL": stack["api"],
@@ -5673,7 +6257,7 @@ def _scenario_autofill(payload, stack=None):
                 "SIM_DATA_INDEX_URL": _DISPOSABLE["dataIndex"],
                 "BPMN_DIR": os.path.join(src, "kogito-bpmn/src/main/resources/boo/arcana"),
                 "CLAUDE": CLAUDE,
-            })
+            }
             return _autofill_run(touched, src, env, branch, filled, escalate)
 
         subprocess.run(["docker", "rm", "-f", eng], capture_output=True, timeout=60)
@@ -5695,8 +6279,7 @@ def _scenario_autofill(payload, stack=None):
         if not ready:
             return {"ran": False, "reason": "throwaway engine never became ready"}
 
-        env = dict(os.environ)
-        env.update({
+        env = {
             "FLOW_SIM": flow_sim,
             "SIM_ENGINE_URL": "http://%s:8080" % eng,
             "SIM_API_URL": os.environ.get("TEST_API_TARGET", "http://aaf-arcana-cloud-rust:8080"),
@@ -5704,7 +6287,7 @@ def _scenario_autofill(payload, stack=None):
             "SIM_DATA_INDEX_URL": os.environ.get("TEST_DATAINDEX", "http://aaf-data-index:8080"),
             "BPMN_DIR": os.path.join(src, "kogito-bpmn/src/main/resources/boo/arcana"),
             "CLAUDE": CLAUDE,
-        })
+        }
         return _autofill_run(touched, src, env, branch, filled, escalate)
     finally:
         if joined:
@@ -5718,11 +6301,30 @@ def _scenario_autofill(payload, stack=None):
         shutil.rmtree(src, ignore_errors=True)
 
 
+# 自補腳本要連的位址(都是 server 明給它的);牆開著時只在它執行期間、只對它放行。
+_AUTOFILL_URL_KEYS = ("SIM_ENGINE_URL", "SIM_API_URL", "ENGINE_URL", "SIM_DATA_INDEX_URL")
+
+
+def _autofill_exec(src, flow, extra):
+    """跑 PR 的 scripts/scenario-autofill.py(3A-1)。
+
+    它是 **PR 的檔案** —— 以前在 agent 裡以 root、帶 server 整份環境(GH_TOKEN、ARCHIVE_PG…)執行,
+    它叫起來的 `claude -p` 也一樣。牆開著時改以 claude-agent、白名單環境跑,主群組 claude-sim:
+    網路上只多放行 server 交給它的那幾個位址(_AUTOFILL_URL_KEYS),只在這一支執行期間。
+    3A-2(拋棄式堆疊)已合併:有堆疊時那幾個位址是 disposable-*;沒宣告堆疊的產品走舊路,
+    位址仍是主堆疊的 read-API / 引擎 / Data Index,只限這段期間、這一支。"""
+    return _wall_run(["python3", os.path.join(src, "scripts/scenario-autofill.py"), flow],
+                     extra_env=extra, cwd=src, timeout=2400,
+                     allow_urls=[extra[k] for k in _AUTOFILL_URL_KEYS if extra.get(k)], sim=True)
+
+
 def _autofill_run(touched, src, env, branch, filled, escalate):
-    """逐條流程跑 PR 的 scenario-autofill.py,證明過的情境推回 PR。兩條路(拋棄式堆疊 / 舊的臨時引擎)共用。"""
+    """逐條流程跑 PR 的 scenario-autofill.py,證明過的情境推回 PR。兩條路(拋棄式堆疊 / 舊的臨時引擎)共用。
+
+    `env` 是**要額外給它的那幾個鍵**,不是整份環境:執行走 _autofill_exec → _wall_run,牆開著時
+    只給白名單 + 這幾個鍵。傳 dict(os.environ) 進來 = 把 server 的祕密全交給 PR 的腳本。"""
     for flow in touched:
-        af = subprocess.run(["python3", os.path.join(src, "scripts/scenario-autofill.py"), flow],
-                            capture_output=True, text=True, timeout=2400, env=env, cwd=src)
+        af = _autofill_exec(src, flow, env)
         tail = (af.stdout or "")[-400:]
         print("[agent-task-node] autofill %s: rc=%s %s" % (flow, af.returncode, tail.replace("\n", " ")), flush=True)
         if af.returncode == 0 and "無需自動補" not in af.stdout:
@@ -6233,12 +6835,9 @@ def _start_pr_backend(repo, branch, base, piid, net):
         shutil.rmtree(state["src"], ignore_errors=True)
 
     try:
-        auth = ""
-        if os.environ.get("GH_TOKEN"):
-            auth = "x-access-token:" + os.environ["GH_TOKEN"] + "@"
         clone = subprocess.run(
             ["git", "clone", "--depth", "50", "--branch", branch,
-             f"https://{auth}github.com/{repo}", src],
+             _gh_url(repo), src],
             capture_output=True, text=True, timeout=600)
         if clone.returncode != 0:
             print("[agent-task-node] " + "pr-backend: clone failed, falling back to the deployed API", flush=True)
@@ -6499,9 +7098,8 @@ def _start_disposable_stack(repo, branch, base, piid, decl):
         return stack, teardown
 
     try:
-        auth = ("x-access-token:" + os.environ["GH_TOKEN"] + "@") if os.environ.get("GH_TOKEN") else ""
-        c = subprocess.run(["git", "clone", "--depth", "50", "--branch", branch,
-                            f"https://{auth}github.com/{repo}", src],
+        # 3A-1:不嵌 token(認證交給 credential helper,讀 server 自己的 GH_TOKEN)。
+        c = subprocess.run(["git", "clone", "--depth", "50", "--branch", branch, _gh_url(repo), src],
                            capture_output=True, text=True, timeout=600)
         if c.returncode != 0:
             return fail("拋棄式後端:clone PR 分支失敗 — " + _redact_secrets((c.stderr or "")[-200:]))
@@ -7121,8 +7719,7 @@ def coverage_flow(payload):
     if not wd:
         return {"ran": False, "reason": "no workspace checkout"}
 
-    token = os.environ.get("GH_TOKEN", "")
-    clone_url = "https://x-access-token:%s@github.com/%s" % (token, repo)
+    clone_url = _gh_url(repo)        # 3A-1:不嵌 token;set-url 把舊 checkout 的 token 洗掉
 
     def _git(*args):
         return subprocess.run(["git", "-C", wd, *args],
@@ -9076,9 +9673,22 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _local_addr(self):
+        try:
+            return self.connection.getsockname()[0]
+        except OSError:
+            return None
+
     def do_GET(self):
+        deny = _wall_gate(self.client_address, self._local_addr(), "GET")
+        if deny:
+            return self._send(403, {"error": deny})
         if self.path == "/healthz":
-            self._send(200, {"ok": True})
+            # 3A-1:compose 要了牆(AGENT_WALL=1)卻沒立起來 → 503,docker 會把容器標成 unhealthy。
+            w = _wall_summary()
+            if w["required"] and not w["up"]:
+                return self._send(503, {"ok": False, "wall": w})
+            self._send(200, {"ok": True, "wall": w})
         elif self.path == "/skills":
             # Skill catalogue for the designer's node picker: every dir in SKILLS_DIR
             # holding a SKILL.md. Only the agent container mounts the skills volume,
@@ -9095,6 +9705,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         task = self.path.rsplit("/", 1)[-1]
+        # 3A-1:AI(claude-agent)打得到本機 :8090(「找 PM 商量」要用),但只收 consult。
+        deny = _wall_gate(self.client_address, self._local_addr(), "POST", task)
+        if deny:
+            print("[agent-task-node] wall: 拒絕 %s %s —— %s" % (self.client_address[0], self.path, deny), flush=True)
+            return self._send(403, {"error": deny})
         if task not in PROMPTS and task not in DETERMINISTIC_TASKS:
             return self._send(404, {"error": f"unknown task {task}"})
         # 只探路由,不開工。
@@ -9266,6 +9881,8 @@ def _announce_optional_capabilities():
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8090"))
+    _wall_setup()                   # 3A-1:AGENT_WALL=1 才動作;沒立起來時 AI 工作階段一律不開
+    threading.Thread(target=_dind_preload, daemon=True, name="dind-preload").start()
     print(f"[agent-task-node] listening on :{port} (claude={CLAUDE})", flush=True)
     _announce_optional_capabilities()
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
