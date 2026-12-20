@@ -1,4 +1,4 @@
-# PreToolUse hook (Bash + Read) — enforce OSEARCH preflight before:
+﻿# PreToolUse hook (Bash + Read) — enforce OSEARCH preflight before:
 #   (a) raw sqlite3 SEARCH (LIKE / MATCH / msg_fts / GLOB) — HARD DENY regardless of sentinel,
 #   (b) raw sqlite3 metadata against archive DB — allow only if sentinel valid,
 #   (c) Select-String / Get-Content / sls / cat / head / tail / sed / awk on a
@@ -63,7 +63,11 @@
 # Registration: PreToolUse matchers Bash + Read (see install.ps1)
 
 $ErrorActionPreference = 'SilentlyContinue'
-$input_raw = [Console]::In.ReadToEnd()
+# Claude Code sends UTF-8 on stdin and crs.exe prints UTF-8. Windows PowerShell 5.1
+# decodes both with the ANSI code page (cp950 on zh-TW), turning Chinese into
+# mojibake so no Chinese trigger word ever matches. Read and decode as UTF-8.
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$input_raw = (New-Object IO.StreamReader([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false))).ReadToEnd()
 
 try {
     $payload = $input_raw | ConvertFrom-Json

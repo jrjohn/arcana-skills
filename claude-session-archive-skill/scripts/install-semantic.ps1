@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Add Ollama + bge-m3 semantic stack on Windows.
 

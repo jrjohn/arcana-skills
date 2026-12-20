@@ -50,7 +50,7 @@ PREFIX_ARG=()
 
 # Single-instance guard, stale-safe (clears the lock if the holder PID is gone).
 # KeepAlive already serialises launchd runs; this also blocks stray manual runs.
-LOCK=/tmp/crs-distill.lock
+LOCK=/tmp/crs-distill${CRS_PG_DB:+-$CRS_PG_DB}.lock  # one lock per database: a second job on another DB must not see the first as itself
 if ! mkdir "$LOCK" 2>/dev/null; then
   if [ -f "$LOCK/pid" ] && kill -0 "$(cat "$LOCK/pid" 2>/dev/null)" 2>/dev/null; then
     echo "$(date '+%F %T') already running (pid $(cat "$LOCK/pid")), skip"; exit 0

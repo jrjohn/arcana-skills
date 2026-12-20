@@ -198,7 +198,7 @@ crs --help
 Prerequisites on Windows:
 - Rust toolchain (rustup-init.exe → `rustup default stable`)
 - sqlite3.exe in PATH (`winget install -e --id SQLite.SQLite`)
-- PowerShell 5.1+ (built in to Windows 10/11)
+- PowerShell 5.1+ (built in to Windows 10/11). All `.ps1` ship as **UTF-8 with BOM** and the hooks read stdin as UTF-8 (2026-12-18): without the BOM, 5.1 reads the file in the ANSI code page (cp950 on zh-TW), a non-ASCII comment breaks the quoting and the hook fails to parse; without the UTF-8 stdin read, Chinese prompts arrive as mojibake and no trigger word ever matches. Keep the BOM when editing these files. PowerShell 7 (`pwsh`) is needed only for `ocr-win.ps1`
 
 ## Step 4 (optional) — Semantic search via Ollama + sqlite-vec
 

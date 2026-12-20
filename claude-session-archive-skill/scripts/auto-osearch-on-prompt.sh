@@ -92,14 +92,20 @@ if [ -f "$COOLDOWN" ]; then
     rm -f "$COOLDOWN"
 fi
 
+# --for-prompt (crs >= 2026-12-17) drops tool output and earlier injected lookups
+# (an injected lookup is archived and then outranks what it quoted). Older crs
+# rejects the flag, so only pass it when supported.
+FOR_PROMPT=""
+"$CRS" osearch --help 2>/dev/null | grep -q -- '--for-prompt' && FOR_PROMPT="--for-prompt"
+
 if command -v timeout >/dev/null 2>&1; then
-    result=$(timeout "$SEARCH_TIMEOUT" "$CRS" osearch "$prompt" 2>/dev/null); rc=$?
+    result=$(timeout "$SEARCH_TIMEOUT" "$CRS" osearch $FOR_PROMPT "$prompt" 2>/dev/null); rc=$?
 elif command -v gtimeout >/dev/null 2>&1; then
-    result=$(gtimeout "$SEARCH_TIMEOUT" "$CRS" osearch "$prompt" 2>/dev/null); rc=$?
+    result=$(gtimeout "$SEARCH_TIMEOUT" "$CRS" osearch $FOR_PROMPT "$prompt" 2>/dev/null); rc=$?
 elif command -v perl >/dev/null 2>&1; then
-    result=$(perl -e 'alarm shift; exec @ARGV' "$SEARCH_TIMEOUT" "$CRS" osearch "$prompt" 2>/dev/null); rc=$?
+    result=$(perl -e 'alarm shift; exec @ARGV' "$SEARCH_TIMEOUT" "$CRS" osearch $FOR_PROMPT "$prompt" 2>/dev/null); rc=$?
 else
-    result=$("$CRS" osearch "$prompt" 2>/dev/null); rc=$?
+    result=$("$CRS" osearch $FOR_PROMPT "$prompt" 2>/dev/null); rc=$?
 fi
 
 # Timed out (cap killed it) → arm breaker, skip this turn.
