@@ -44,6 +44,15 @@ fn ollama_url() -> String {
     }
     OLLAMA_URL_DEFAULT.to_string()
 }
+// Optional bearer token for an authenticated embed proxy (e.g. https://arcana.boo/embed/).
+// Unset = no header, identical to previous behaviour.
+fn ollama_post(client: &reqwest::blocking::Client, url: &str) -> reqwest::blocking::RequestBuilder {
+    let rb = client.post(url);
+    match std::env::var("CRS_OLLAMA_TOKEN") {
+        Ok(t) if !t.is_empty() => rb.bearer_auth(t),
+        _ => rb,
+    }
+}
 const MODEL: &str = "bge-m3";
 const VEC_DIM: usize = 1024;
 
@@ -451,7 +460,7 @@ fn http_client() -> Result<reqwest::blocking::Client> {
 
 fn embed_text(client: &reqwest::blocking::Client, text: &str) -> Result<Vec<f32>> {
     let body = serde_json::json!({ "model": MODEL, "input": text });
-    let resp: EmbedResponse = client.post(&ollama_url()).json(&body).send()?.error_for_status()?.json()?;
+    let resp: EmbedResponse = ollama_post(client, &ollama_url()).json(&body).send()?.error_for_status()?.json()?;
     let v = resp
         .embeddings
         .into_iter()
@@ -3406,7 +3415,7 @@ fn account_options_url(url: String, email: Option<&str>, org: Option<&str>) -> S
 #[cfg(feature = "pg-backend")]
 fn embed_pg_query(client: &reqwest::blocking::Client, text: &str) -> Result<Vec<f32>> {
     let body = serde_json::json!({ "model": PG_EMBED_MODEL, "input": text });
-    let resp: EmbedResponse = client.post(&ollama_url()).json(&body).send()?.error_for_status()?.json()?;
+    let resp: EmbedResponse = ollama_post(client, &ollama_url()).json(&body).send()?.error_for_status()?.json()?;
     let v = resp.embeddings.into_iter().next().ok_or_else(|| anyhow!("ollama returned no embedding"))?;
     if v.len() != PG_VEC_DIM {
         bail!("expected {}-dim, got {}", PG_VEC_DIM, v.len());
