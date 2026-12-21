@@ -4125,12 +4125,23 @@ def _crs_pg_env():
     return e
 
 
+# 記憶查詢先用「這張單 / 這次建置」自己的內容。2026-12-21 實測:以前第一個鍵是 `prompt`,而每個 sdlc
+# 節點的提示詞都以同一段【節點契約(三條,強制)】開頭 —— 截 400 字後查詢**全是那段共用文字**,
+# 最近的命中永遠是別輪同一段提示詞(d=0.136),跟這張單無關。恢復後第一輪 SA:0 筆可用。
+_MEM_QUERY_KEYS = ("feature_request", "subject", "cause", "job", "buildResult", "prUrl", "slug")
+# 每關共用的段落:從【節點契約…】到下一個【…】段落標題或空行。只在退回去用提示詞時才拿掉。
+_SHARED_PROMPT_BLOCK = re.compile(r"【節點契約[^】]*】[\s\S]*?(?=\n\s*\n|【(?!節點契約)|$)")
+_AUDIT_MARKER = re.compile(r"〔稽核識別:[^〕]*〕")
+
+
 def _mem_query(payload):
     src = dict(payload)
     src.update(payload.get("data") or {})
-    parts = [str(src[k]) for k in ("prompt", "job", "cause", "subject",
-                                   "buildResult", "prUrl", "ai_input") if src.get(k)]
-    return " ".join(parts)[:400]
+    parts = [str(src[k]) for k in _MEM_QUERY_KEYS if src.get(k)]
+    if not parts:   # 沒有單子內容(對話、設計器…)才用提示詞,而且先拿掉每關共用的段落
+        parts = [_SHARED_PROMPT_BLOCK.sub(" ", str(src[k])) for k in ("prompt", "ai_input") if src.get(k)]
+    q = _AUDIT_MARKER.sub(" ", " ".join(parts))
+    return " ".join(q.split())[:400]
 
 
 # Circuit breaker: trip only after PREFETCH_FAIL_THRESHOLD *consecutive* failures
@@ -4201,9 +4212,11 @@ def _project_mem_home(product):
 #     {ts}  [{project}]  {role 或 role/tool}  (d={distance})  {content 前 200 字}
 # 2026-12-21 實測:舊寫法帶 `--json` → rc=2「unexpected argument '--json'」→ except 吞掉 → 回空。
 # 這段預取從上線起**一次都沒有注入過東西**,而且沒有留下任何一行 log。
-_VSEARCH_LINE = re.compile(r"^(\S+)  \[([^\]]*)\]  (\S+)  \(d=([0-9.]+)\)  (.*)$")
+# ts 可以是空的:`last-prompt` 這種中繼資料列沒有時間,行首就是兩個空白(12-21 實測,16 筆全是這種
+# → 以前被當成「格式不符」略過,log 寫「0 of 0 hits」,看起來像搜尋沒結果,其實是查詢錯了)。
+_VSEARCH_LINE = re.compile(r"^(\S*)\s*\[([^\]]*)\]  (\S+)  \(d=([0-9.]+)\)  (.*)$")
 # 不是「判定或結論」的列:工具輸出、工具呼叫、思考、附件(同一個答案的另一份)、標記語言。
-_RECALL_NOISE_PREFIX = ("[TOOL_RESULT]", "[TOOL_USE", "[THINKING", '{"attachment"', "<")
+_RECALL_NOISE_PREFIX = ("[TOOL_RESULT]", "[TOOL_USE", "[THINKING", '{"attachment"', '{"lastPrompt"', "<")
 # 旁白:「我先查一下歷史」這類句子在記憶裡約 436 筆,語意上又最像查詢,最容易被撈回來。
 _RECALL_NARRATION = re.compile(
     r"^(let me|let's|i'll|i will|i'm going to|i am going to|now i|now let|next,? i|okay|ok,|"
@@ -4250,8 +4263,16 @@ def _recall_keep(row):
     return row.get("distance", 9) <= RECALL_MAX_DISTANCE
 
 
-def project_memory_recall(product, query, limit=4):
-    """Semantic recall over THIS product's own node conversations. Never raises."""
+def _own_round(row, piid):
+    """這一筆是不是這一輪自己的對話。crs 把 project 截在 40 字(`work-` + piid 前 35 字)。"""
+    proj = row.get("project") or ""
+    return bool(piid and proj.startswith("work-") and ("work-" + piid).startswith(proj))
+
+
+def project_memory_recall(product, query, limit=4, piid=None):
+    """Semantic recall over THIS product's own node conversations. Never raises.
+
+    `piid` = 這一輪的流程實例:它自己的對話會被即時收進記憶,查回來的是剛剛自己說的話,不算「上一輪」。"""
     home = _project_mem_home(product)
     if not (PROJECT_MEM and home and query and os.path.isfile(_project_mem_db(home))):
         return ""
@@ -4262,8 +4283,9 @@ def project_memory_recall(product, query, limit=4):
                 "CRS_DB": _project_mem_db(home),
                 "CRS_OLLAMA_URL": PROJECT_MEM_OLLAMA})
     try:
-        # 多撈幾筆再篩:語意最近的前幾名常常是工具輸出和旁白(實測前 12 名只有 5 筆是判定)。
-        p = subprocess.run([PROJECT_MEM_CRS, "vsearch", "--limit", str(limit * 4), query],
+        # 多撈幾筆再篩:語意最近的前幾名常常是工具輸出和旁白(實測前 12 名只有 5 筆是判定),
+        # 而且這一輪自己的對話會即時收進來、又最像查詢(12-21 SA:16 筆裡 13 筆是自己這輪的)。
+        p = subprocess.run([PROJECT_MEM_CRS, "vsearch", "--limit", str(limit * 8), query],
                            capture_output=True, text=True, timeout=PREFETCH_TIMEOUT, env=env)
     except Exception as e:                                      # noqa: BLE001
         print("[agent-task-node] project-memory recall failed: %s" % e, flush=True)
@@ -4275,8 +4297,11 @@ def project_memory_recall(product, query, limit=4):
               % (p.returncode, first[:200]), flush=True)
         return ""
     parsed = _parse_vsearch(p.stdout)
-    lines, seen = [], set()
+    lines, seen, own = [], set(), 0
     for r in parsed:
+        if _own_round(r, piid):
+            own += 1
+            continue
         if not _recall_keep(r):
             continue
         key = r["content"][:80]
@@ -4287,8 +4312,8 @@ def project_memory_recall(product, query, limit=4):
         lines.append(f"- [{r['ts'][:16]}|{r['role'][:12]}] {content}")
         if len(lines) >= limit:
             break
-    print("[agent-task-node] project-memory recall: %d injected of %d hits (%s)"
-          % (len(lines), len(parsed), product), flush=True)
+    print("[agent-task-node] project-memory recall: %d injected of %d hits (%s; %d from this round skipped; q=%s)"
+          % (len(lines), len(parsed), product, own, query[:60].replace("\n", " ")), flush=True)
     if not lines:
         return ""
     # Named as this product's own history so the model can weigh it against the spec
@@ -4484,7 +4509,7 @@ def _with_memory(prompt, payload):
     an hour ago is the more immediate constraint.
     """
     parts = []
-    prod = project_memory_recall(_project_slug(payload), _mem_query(payload))
+    prod = project_memory_recall(_project_slug(payload), _mem_query(payload), piid=payload.get("_piid"))
     if prod:
         parts.append(prod)
     team = fetch_memory(_mem_query(payload))
