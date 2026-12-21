@@ -5340,6 +5340,7 @@ SPEC_SECTIONS = {
     "design":       "設計項目",
     "files":        "影響的檔案",
     "steps":        "實作步驟",
+    "handoff":      "交接摘要",
 }
 
 # 節點的內部簿記 —— 是資料,不是規格。放進附錄並標明來歷,
@@ -5913,8 +5914,12 @@ def implement_flow(payload):
             "properties": {
                 "summary": {"type": "string"},
                 "filesChanged": {"type": "array", "items": {"type": "string"}},
-                "testsPass": {"type": "boolean"}},
-            "required": ["summary"]}
+                "testsPass": {"type": "boolean"},
+                # BPMN 的實作提示詞強制「輸出最後附 handoff」,但這份 schema 以前沒有這一欄,
+                # 所以 --json-schema 每次都把它丟掉。PM 與 Test 要的是「為什麼這樣改」。
+                "handoff": {"type": "string",
+                            "description": "交接摘要(≤20 行):完成什麼 / 關鍵決定與理由 / 下一節點需要注意什麼"}},
+            "required": ["summary", "handoff"]}
         schema = json.dumps(sch) if not isinstance(sch, str) else sch
         _ensure_claude_config()           # skip-permissions needs ~/.claude.json present
         cp = dict(payload)
@@ -5923,6 +5928,7 @@ def implement_flow(payload):
         result = _invoke_claude(full_prompt, schema, cp,
                                 int(payload.get("wall") or 3300), cwd=workdir)  # 55min: finish in ONE attempt (avoid ×3 retry)
         summary = result.get("summary") if isinstance(result, dict) else str(result)
+        handoff = (result.get("handoff") or "") if isinstance(result, dict) else ""
 
         # --- Phase C: deterministic gated PR ---
         def _git(*args):
@@ -5969,6 +5975,7 @@ def implement_flow(payload):
                                         int(payload.get("wall") or 1800), cwd=workdir)
                 if isinstance(result, dict) and result.get("summary"):
                     summary = result.get("summary")
+                    handoff = result.get("handoff") or handoff
             except Exception as e:
                 build_status = "fix-invoke-error: %s" % e
                 break
@@ -6028,6 +6035,7 @@ def implement_flow(payload):
                                         int(payload.get("wall") or 1800), cwd=workdir)
                     if isinstance(_r, dict) and _r.get("summary"):
                         summary = _r.get("summary")
+                        handoff = _r.get("handoff") or handoff
                 except Exception as e:
                     selftest_status = "fix-invoke-error: %s" % e
                     break
@@ -6066,7 +6074,7 @@ def implement_flow(payload):
                 n_ahead = int((ahead.stdout or "0").strip() or 0) if ahead.returncode == 0 else 0
                 if n_ahead == 0:
                     return {"error": "implement produced no changes for %s" % slug,
-                            "summary": summary, "pushed": False}
+                            "summary": summary, "handoff": handoff, "pushed": False}
                 print("[agent-task-node] nothing to commit, but %d commit(s) ahead of %s — "
                       "the agent committed its own work; continuing to push/PR"
                       % (n_ahead, base), flush=True)
@@ -6077,7 +6085,7 @@ def implement_flow(payload):
         # dry_run: prove the clone + Claude-writes-code phase without opening a PR.
         if payload.get("dry_run"):
             stat = _git("diff", "--stat", "%s..HEAD" % base)
-            return {"dry_run": True, "branch": branch, "summary": summary,
+            return {"dry_run": True, "branch": branch, "summary": summary, "handoff": handoff,
                     "filesChanged": files_changed, "diffstat": stat.stdout[-2000:],
                     "pushed": False}
         # 蓋章:把這一輪的身分寫進 HEAD 的 trailer。做在 push 之前、對 HEAD amend ——
@@ -6200,7 +6208,7 @@ def implement_flow(payload):
                  "--json", "url", "--jq", ".[0].url"],
                 capture_output=True, text=True, timeout=120, env=env).stdout.strip()
         if existing:
-            return {"prUrl": existing, "branch": branch, "summary": summary, "stackedOn": inherited,
+            return {"prUrl": existing, "branch": branch, "summary": summary, "handoff": handoff, "stackedOn": inherited,
                     "filesChanged": files_changed, "pushed": True,
                     "buildStatus": build_status, "selftestStatus": selftest_status, "prReused": True,
                     "supersededPrs": superseded}
@@ -6219,14 +6227,14 @@ def implement_flow(payload):
                  "--json", "url", "--jq", ".[0].url"],
                 capture_output=True, text=True, timeout=120, env=env).stdout.strip()
             if recovered:
-                return {"prUrl": recovered, "branch": branch, "summary": summary, "stackedOn": inherited,
+                return {"prUrl": recovered, "branch": branch, "summary": summary, "handoff": handoff, "stackedOn": inherited,
                         "filesChanged": files_changed, "pushed": True,
                         "buildStatus": build_status, "selftestStatus": selftest_status, "prReused": True,
                         "supersededPrs": superseded}
             return {"error": "pr create failed: %s" % (pr.stderr or pr.stdout)[-500:],
                     "branch": branch, "filesChanged": files_changed}
         pr_url = pr.stdout.strip().splitlines()[-1] if pr.stdout.strip() else ""
-        return {"prUrl": pr_url, "branch": branch, "summary": summary, "stackedOn": inherited,
+        return {"prUrl": pr_url, "branch": branch, "summary": summary, "handoff": handoff, "stackedOn": inherited,
                 "filesChanged": files_changed, "pushed": True, "buildStatus": build_status, "selftestStatus": selftest_status,
                 "supersededPrs": superseded}
     except subprocess.TimeoutExpired:

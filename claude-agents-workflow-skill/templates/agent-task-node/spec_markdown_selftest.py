@@ -22,7 +22,7 @@
 
 注意:arcana-skills 目前沒有 CI,所以這支不會自動跑。這是實話,不是設計。
 """
-import importlib.util, json, os, re, subprocess, sys, tempfile
+import inspect, importlib.util, json, os, re, subprocess, sys, tempfile
 
 D = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, D)
@@ -271,6 +271,16 @@ else:
         check("新做法:%d/%d 句都在 .docx 裡(%d 字)"
               % (len(new_hits), len(needles), len(t_new)), len(new_hits) == len(needles))
         check("新的比舊的多出真內文", len(t_new) > len(t_old))
+
+print("\n交接摘要(handoff)—— 2026-12-21:提示詞強制附,但 schema 沒這欄,每次都被丟掉")
+_h = m._spec_markdown("srs", "x", {"problem": "p", "handoff": "完成 A;決定用 B,因為 C;下一站注意 D"})
+check("handoff 有中文標題「交接摘要」,不是原樣的鍵名", "交接摘要" in _h and "## 2. handoff" not in _h)
+check("handoff 內文在文件裡", "決定用 B,因為 C" in _h)
+_src = inspect.getsource(m.implement_flow)
+check("implement 的預設輸出格式有 handoff,而且是必填",
+      '"handoff": {"type": "string"' in _src and '"required": ["summary", "handoff"]' in _src)
+check("implement 的回傳(開 PR / 沿用 PR / 找回 PR / dry_run / 沒改動)都帶 handoff",
+      _src.count('"handoff": handoff') >= 5)
 
 print("\n" + "═" * 46)
 if notrun:
