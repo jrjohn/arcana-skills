@@ -42,6 +42,11 @@ jobs:
       - name: runaway_guard_selftest.py
         run: python3 runaway_guard_selftest.py
 
+      # 產品記憶的預先注入真的會注入東西(2026-12-21:舊寫法帶 crs-sqlite 沒有的 --json,
+      # 從上線起一次都沒注入過)。D 組要真的記憶庫,這裡明說沒跑;容器內設 LIVE=1 才跑。
+      - name: project_memory_recall_selftest.py
+        run: python3 project_memory_recall_selftest.py
+
       # 佈局契約需要 arcana-ai-bpm 的 workspace-git.sh 才跑得起來 ——
       # 它在那邊的 pipeline 裡跑(兩份實作都在)。這裡只確認它**會誠實地說自己沒跑**,
       # 而不是靜靜地通過:少一份實作等於契約只驗了一半。
