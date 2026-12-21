@@ -4196,6 +4196,60 @@ def _project_mem_home(product):
     return os.path.join(PROJECT_MEM_ROOT, product)
 
 
+# crs-sqlite 的 vsearch **沒有 `--json`**。它印的是一行一筆的文字(crs src/main.rs `cmd_vsearch`,
+# sqlite 版):
+#     {ts}  [{project}]  {role 或 role/tool}  (d={distance})  {content 前 200 字}
+# 2026-12-21 實測:舊寫法帶 `--json` → rc=2「unexpected argument '--json'」→ except 吞掉 → 回空。
+# 這段預取從上線起**一次都沒有注入過東西**,而且沒有留下任何一行 log。
+_VSEARCH_LINE = re.compile(r"^(\S+)  \[([^\]]*)\]  (\S+)  \(d=([0-9.]+)\)  (.*)$")
+# 不是「判定或結論」的列:工具輸出、工具呼叫、思考、附件(同一個答案的另一份)、標記語言。
+_RECALL_NOISE_PREFIX = ("[TOOL_RESULT]", "[TOOL_USE", "[THINKING", '{"attachment"', "<")
+# 旁白:「我先查一下歷史」這類句子在記憶裡約 436 筆,語意上又最像查詢,最容易被撈回來。
+_RECALL_NARRATION = re.compile(
+    r"^(let me|let's|i'll|i will|i'm going to|i am going to|now i|now let|next,? i|okay|ok,|"
+    r"我先|我來|我正在|我要先|讓我|接著|現在我|好,|好的)", re.I)
+# 短句又以動名詞 / I've / I'm 開頭的,幾乎都是「我正在做什麼」的進度旁白(12-21 實測:
+# 「Reading the existing designer code … before writing the approval-gate feature.」)。
+# 長句不套這條:結論常常很長,而 crs 會把內容截在 200 字。Nothing / Something 開頭的是結論,不算。
+_RECALL_SHORT_NARRATION = re.compile(
+    r"^(?!(?:no|some|every|any)thing\b)([a-z]+ing\b|i'm\b|i've\b|i have\b|first,|now,)", re.I)
+RECALL_SHORT_CHARS = 160
+RECALL_MIN_CHARS = int(os.environ.get("PROJECT_MEM_RECALL_MIN_CHARS", "100"))
+RECALL_MAX_DISTANCE = float(os.environ.get("PROJECT_MEM_RECALL_MAX_DISTANCE", "0.5"))
+
+
+def _parse_vsearch(stdout):
+    """crs-sqlite vsearch 的文字輸出 → [{ts, project, role, tool, distance, content}]。對不上格式的行略過。"""
+    out = []
+    for line in (stdout or "").splitlines():
+        mt = _VSEARCH_LINE.match(line.rstrip("\n"))
+        if not mt:
+            continue
+        ts, proj, tag, dist, content = mt.groups()
+        role, _, tool = tag.partition("/")
+        try:
+            d = float(dist)
+        except ValueError:
+            continue
+        out.append({"ts": ts, "project": proj, "role": role, "tool": tool,
+                    "distance": d, "content": content.strip()})
+    return out
+
+
+def _recall_keep(row):
+    """只留 AI 自己寫的判定 / 結論:assistant、沒有工具、不是雜訊開頭、不是短旁白、夠近。"""
+    c = row.get("content") or ""
+    if row.get("role") != "assistant" or row.get("tool"):
+        return False
+    if c.startswith(_RECALL_NOISE_PREFIX):
+        return False
+    if len(c) < RECALL_MIN_CHARS or _RECALL_NARRATION.match(c):
+        return False
+    if len(c) < RECALL_SHORT_CHARS and _RECALL_SHORT_NARRATION.match(c):
+        return False
+    return row.get("distance", 9) <= RECALL_MAX_DISTANCE
+
+
 def project_memory_recall(product, query, limit=4):
     """Semantic recall over THIS product's own node conversations. Never raises."""
     home = _project_mem_home(product)
@@ -4208,19 +4262,33 @@ def project_memory_recall(product, query, limit=4):
                 "CRS_DB": _project_mem_db(home),
                 "CRS_OLLAMA_URL": PROJECT_MEM_OLLAMA})
     try:
-        p = subprocess.run([PROJECT_MEM_CRS, "vsearch", "--json", "--limit", str(limit), query],
+        # 多撈幾筆再篩:語意最近的前幾名常常是工具輸出和旁白(實測前 12 名只有 5 筆是判定)。
+        p = subprocess.run([PROJECT_MEM_CRS, "vsearch", "--limit", str(limit * 4), query],
                            capture_output=True, text=True, timeout=PREFETCH_TIMEOUT, env=env)
-        rows = (json.loads(p.stdout).get("results", [])
-                if p.returncode == 0 and p.stdout.strip() else [])
-    except Exception:
+    except Exception as e:                                      # noqa: BLE001
+        print("[agent-task-node] project-memory recall failed: %s" % e, flush=True)
         return ""
-    lines = []
-    for r in rows:
-        ts = (r.get("ts") or "")[:16]
-        role = (r.get("role") or "")[:12]
-        content = " ".join((r.get("content") or "").split())[:280]
-        if content:
-            lines.append(f"- [{ts}|{role}] {content}")
+    if p.returncode != 0:
+        # 以前這裡是沉默的,所以壞了五個月沒人知道。
+        first = ((p.stderr or p.stdout or "").strip().splitlines() or ["(沒有輸出)"])[0]
+        print("[agent-task-node] project-memory recall failed rc=%s: %s"
+              % (p.returncode, first[:200]), flush=True)
+        return ""
+    parsed = _parse_vsearch(p.stdout)
+    lines, seen = [], set()
+    for r in parsed:
+        if not _recall_keep(r):
+            continue
+        key = r["content"][:80]
+        if key in seen:
+            continue
+        seen.add(key)
+        content = " ".join(r["content"].split())[:280]
+        lines.append(f"- [{r['ts'][:16]}|{r['role'][:12]}] {content}")
+        if len(lines) >= limit:
+            break
+    print("[agent-task-node] project-memory recall: %d injected of %d hits (%s)"
+          % (len(lines), len(parsed), product), flush=True)
     if not lines:
         return ""
     # Named as this product's own history so the model can weigh it against the spec
@@ -5272,6 +5340,7 @@ SPEC_SECTIONS = {
     "design":       "設計項目",
     "files":        "影響的檔案",
     "steps":        "實作步驟",
+    "handoff":      "交接摘要",
 }
 
 # 節點的內部簿記 —— 是資料,不是規格。放進附錄並標明來歷,
@@ -5845,8 +5914,12 @@ def implement_flow(payload):
             "properties": {
                 "summary": {"type": "string"},
                 "filesChanged": {"type": "array", "items": {"type": "string"}},
-                "testsPass": {"type": "boolean"}},
-            "required": ["summary"]}
+                "testsPass": {"type": "boolean"},
+                # BPMN 的實作提示詞強制「輸出最後附 handoff」,但這份 schema 以前沒有這一欄,
+                # 所以 --json-schema 每次都把它丟掉。PM 與 Test 要的是「為什麼這樣改」。
+                "handoff": {"type": "string",
+                            "description": "交接摘要(≤20 行):完成什麼 / 關鍵決定與理由 / 下一節點需要注意什麼"}},
+            "required": ["summary", "handoff"]}
         schema = json.dumps(sch) if not isinstance(sch, str) else sch
         _ensure_claude_config()           # skip-permissions needs ~/.claude.json present
         cp = dict(payload)
@@ -5855,6 +5928,7 @@ def implement_flow(payload):
         result = _invoke_claude(full_prompt, schema, cp,
                                 int(payload.get("wall") or 3300), cwd=workdir)  # 55min: finish in ONE attempt (avoid ×3 retry)
         summary = result.get("summary") if isinstance(result, dict) else str(result)
+        handoff = (result.get("handoff") or "") if isinstance(result, dict) else ""
 
         # --- Phase C: deterministic gated PR ---
         def _git(*args):
@@ -5901,6 +5975,7 @@ def implement_flow(payload):
                                         int(payload.get("wall") or 1800), cwd=workdir)
                 if isinstance(result, dict) and result.get("summary"):
                     summary = result.get("summary")
+                    handoff = result.get("handoff") or handoff
             except Exception as e:
                 build_status = "fix-invoke-error: %s" % e
                 break
@@ -5960,6 +6035,7 @@ def implement_flow(payload):
                                         int(payload.get("wall") or 1800), cwd=workdir)
                     if isinstance(_r, dict) and _r.get("summary"):
                         summary = _r.get("summary")
+                        handoff = _r.get("handoff") or handoff
                 except Exception as e:
                     selftest_status = "fix-invoke-error: %s" % e
                     break
@@ -5998,7 +6074,7 @@ def implement_flow(payload):
                 n_ahead = int((ahead.stdout or "0").strip() or 0) if ahead.returncode == 0 else 0
                 if n_ahead == 0:
                     return {"error": "implement produced no changes for %s" % slug,
-                            "summary": summary, "pushed": False}
+                            "summary": summary, "handoff": handoff, "pushed": False}
                 print("[agent-task-node] nothing to commit, but %d commit(s) ahead of %s — "
                       "the agent committed its own work; continuing to push/PR"
                       % (n_ahead, base), flush=True)
@@ -6009,7 +6085,7 @@ def implement_flow(payload):
         # dry_run: prove the clone + Claude-writes-code phase without opening a PR.
         if payload.get("dry_run"):
             stat = _git("diff", "--stat", "%s..HEAD" % base)
-            return {"dry_run": True, "branch": branch, "summary": summary,
+            return {"dry_run": True, "branch": branch, "summary": summary, "handoff": handoff,
                     "filesChanged": files_changed, "diffstat": stat.stdout[-2000:],
                     "pushed": False}
         # 蓋章:把這一輪的身分寫進 HEAD 的 trailer。做在 push 之前、對 HEAD amend ——
@@ -6132,7 +6208,7 @@ def implement_flow(payload):
                  "--json", "url", "--jq", ".[0].url"],
                 capture_output=True, text=True, timeout=120, env=env).stdout.strip()
         if existing:
-            return {"prUrl": existing, "branch": branch, "summary": summary, "stackedOn": inherited,
+            return {"prUrl": existing, "branch": branch, "summary": summary, "handoff": handoff, "stackedOn": inherited,
                     "filesChanged": files_changed, "pushed": True,
                     "buildStatus": build_status, "selftestStatus": selftest_status, "prReused": True,
                     "supersededPrs": superseded}
@@ -6151,14 +6227,14 @@ def implement_flow(payload):
                  "--json", "url", "--jq", ".[0].url"],
                 capture_output=True, text=True, timeout=120, env=env).stdout.strip()
             if recovered:
-                return {"prUrl": recovered, "branch": branch, "summary": summary, "stackedOn": inherited,
+                return {"prUrl": recovered, "branch": branch, "summary": summary, "handoff": handoff, "stackedOn": inherited,
                         "filesChanged": files_changed, "pushed": True,
                         "buildStatus": build_status, "selftestStatus": selftest_status, "prReused": True,
                         "supersededPrs": superseded}
             return {"error": "pr create failed: %s" % (pr.stderr or pr.stdout)[-500:],
                     "branch": branch, "filesChanged": files_changed}
         pr_url = pr.stdout.strip().splitlines()[-1] if pr.stdout.strip() else ""
-        return {"prUrl": pr_url, "branch": branch, "summary": summary, "stackedOn": inherited,
+        return {"prUrl": pr_url, "branch": branch, "summary": summary, "handoff": handoff, "stackedOn": inherited,
                 "filesChanged": files_changed, "pushed": True, "buildStatus": build_status, "selftestStatus": selftest_status,
                 "supersededPrs": superseded}
     except subprocess.TimeoutExpired:
