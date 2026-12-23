@@ -47,6 +47,11 @@ jobs:
       - name: project_memory_recall_selftest.py
         run: python3 project_memory_recall_selftest.py
 
+      # 合併由 server 自己做(2026-12-22 #1104:AI 的 token 唯讀,全部過關卻合不進去)。
+      # AI 說可以不代表就合:草稿、衝突、換過 commit、缺檢查、紅燈都要擋。GitHub 全是假的。
+      - name: server_merge_selftest.py
+        run: python3 server_merge_selftest.py
+
       # 佈局契約需要 arcana-ai-bpm 的 workspace-git.sh 才跑得起來 ——
       # 它在那邊的 pipeline 裡跑(兩份實作都在)。這裡只確認它**會誠實地說自己沒跑**,
       # 而不是靜靜地通過:少一份實作等於契約只驗了一半。
