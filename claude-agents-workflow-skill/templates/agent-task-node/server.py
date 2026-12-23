@@ -109,6 +109,7 @@ STUB_RESPONSES = {
     "decide": {"action": "merge", "resolved": True, "reason": "stub: build green, merge"},
     "escalate": {"resolution": "recorded", "action": "stub: recorded for review", "reason": "stub: exhausted -> recorded"},
     "pm-review": {"verdict": "GO", "dimensions": [{"name": "stub", "pass": True, "note": "stub"}], "feedback": "", "confidence": 0.9},
+    "retro-meeting": {"lessons": []},
     "intake": {"sufficient": True, "understanding": "stub", "openQuestions": [], "assumptions": [], "outOfScope": []},
 }
 
@@ -251,9 +252,12 @@ SCHEMAS = {
         "properties": {
             "verdict": {"type": "string", "enum": ["GO", "NOGO", "HOLD", "BLOCKED"]},
             "dimensions": {"type": "array", "items": {"type": "object", "properties": {
-                "name": {"type": "string"}, "pass": {"type": "boolean"}, "note": {"type": "string"}},
+                # null = 沒驗到。沒驗到不是不過:環境壞掉的那幾輪,usability 曾被一律記成「不過」。
+                "name": {"type": "string"}, "pass": {"type": ["boolean", "null"]}, "note": {"type": "string"}},
                 "required": ["name", "pass"]}},
             "feedback": {"type": "string"},
+            # 該由誰修。流程依它退回那一關;以前一律退回 implement,規格錯了也叫實作重做。
+            "owner": {"type": "string", "enum": ["SA", "SD", "uiux", "implement", "test-harness", "platform"]},
             "confidence": {"type": "number"},
             "backlog": {"type": "array", "items": {"type": "object", "properties": {"feature_request": {"type": "string"}, "slug": {"type": "string"}, "uiFacing": {"type": "string"}, "priority": {"type": "integer"}}, "required": ["feature_request", "slug"]}},
         },
@@ -276,6 +280,7 @@ SCHEMAS = {
             "layer": {"type": "string",
                       "enum": ["requirement", "design", "code", "test", "environment", "unknown"]},
             "rootCause": {"type": "string"},
+            "owner": {"type": "string", "enum": ["SA", "SD", "uiux", "implement", "test-harness", "platform"]},
             # 證據要指得出位置(file:line / 報告欄位 / 指令輸出),否則與「我覺得」
             # 分不出來 —— 同 pm-blind 的那條硬約束,理由一樣。
             "evidence": {"type": "array", "items": {"type": "string"}},
@@ -283,7 +288,23 @@ SCHEMAS = {
             "notTheProblem": {"type": "array", "items": {"type": "string"}},
             "confidence": {"type": "number"},
         },
-        "required": ["usable", "layer", "rootCause", "evidence"],
+        "required": ["usable", "layer", "owner", "rootCause", "evidence"],
+    },
+    # 一輪結束的回顧會。每位員工最多一條;`sameAs` 指到既有的教訓就不寫新的字。
+    "retro-meeting": {
+        "type": "object",
+        "properties": {
+            "lessons": {"type": "array", "maxItems": 9, "items": {"type": "object", "properties": {
+                "role": {"type": "string", "enum": ["intakereview", "sa", "sd", "uiux", "implement", "test",
+                                                    "coverage", "rootcause", "pmreview"]},
+                "kind": {"type": "string", "enum": ["keep", "avoid", "process"]},
+                "lesson": {"type": "string"},
+                "sameAs": {"type": ["integer", "null"]},
+                "note": {"type": "string"},
+                "source": {"type": "string", "enum": ["retro", "john"]}},
+                "required": ["role", "kind", "lesson", "note", "source"]}},
+        },
+        "required": ["lessons"],
     },
     "escalate": {
         "type": "object",
@@ -1466,7 +1487,12 @@ def dispose_pr(payload):
                 "pr": url}
 
     iid = payload.get("_piid") or ""
-    if verdict == "NOGO":
+    # 該修的是平台或測試工具:這份 PR 沒有被判不好,關掉它等於丟掉一份可能是對的工作。
+    # `reworkOwner` 是流程自己定的(根因分析指過來時沒有 PM 判決可讀)。
+    _HARNESS = ("platform", "test-harness")
+    platform = str(_pv(payload, "reworkOwner") or "") in _HARNESS or (
+        verdict == "NOGO" and str(_obj(review_raw).get("owner") or "") in _HARNESS)
+    if verdict == "NOGO" and not platform:
         body = ("【自動關閉 — PM 判定 NOGO】\n\n"
                 "本輪的 PM 節點判定這份交付不足以出貨,而重試次數已用盡。\n\n"
                 "關閉而不是留著,是因為一個開著的 PR 應該代表「有人可以對它動手」。"
@@ -1482,7 +1508,8 @@ def dispose_pr(payload):
     # HOLD / BLOCKED, or a run that ended without a verdict at all (aborted, escalated, crashed).
     # BLOCKED 是第四態:流水線驗不到(CI 沒跑、測試閘跑不起來),不是產品缺陷也不是要人裁決 ——
     # 轉草稿並說清楚要修的是環境,否則讀佇列的人會把它當成又一個「等裁決」。
-    why = "PM 判定 HOLD — 需要人裁決" if verdict == "HOLD" else \
+    why = "要修的是平台或測試工具,不是這份 PR — 已開單,修好後再驗" if platform else \
+          "PM 判定 HOLD — 需要人裁決" if verdict == "HOLD" else \
           "PM 判定 BLOCKED — 流水線驗不到(CI 沒跑 / 測試閘跑不起來),重驗一次仍如此;要修的是環境,不是這份 PR" if verdict == "BLOCKED" else \
           "流程結束時沒有 PM 判定(中止或升級)"
     body = ("【自動轉為草稿 — %s】\n\n"
@@ -1994,6 +2021,15 @@ def _report_for_pm(report):
             "未讀到的部分不得視為「沒有問題」,若判斷需要它請以 HOLD 要求完整報告 !!]")
 
 
+# 誰該修:PM 與根因分析用同一段話,否則兩個角色對同一個問題會指向不同的人。
+_OWNER_RULE = (
+    "- `owner`:**該由誰修**,流程會把工作退回那一關 —— 選能真的改掉它的人,不是發現它的地方:\n"
+    "  · `SA` 需求或驗收條件寫錯、互相矛盾;`SD` 設計錯了,或檔案清單漏列必要的檔(taskBoundary 超界);"
+    "`uiux` 畫面規格錯了;`implement` 規格都對,是程式或它的單元測試不對。\n"
+    "  · `test-harness` 測試腳本或閘本身壞了;`platform` CI、環境、部署的問題。"
+    "這兩種叫實作重做永遠不會好,流程會結束這一輪並開單修平台。\n")
+
+
 def prompt_root_cause(p):
     """重試耗盡後換角色查根因。輸入是證據,不是敘述。
 
@@ -2038,6 +2074,7 @@ def prompt_root_cause(p):
         "或環境沒起來 —— 那是 test / environment,而在那兩層改產品碼只會讓 diff 變大。\n\n"
         "## 再回答:修復計畫\n"
         "- `rootCause`:一句話,說出**那一個**原因。列三個可能原因等於沒有診斷。\n"
+        + _OWNER_RULE +
         "- `evidence`:每一條都要指得出位置 —— file:line、測試報告的欄位、指令與它的輸出。"
         "指不出位置的推測不要放進來。\n"
         "- `steps`:下一個實作者照著做就能執行的步驟。\n"
@@ -2050,6 +2087,30 @@ def prompt_root_cause(p):
         "那會讓流程再燒掉一整輪實作去追一個編出來的方向。\n\n"
         "## 測試報告(機器產出的判定,不是誰的說法)\n" + rep[:12000] + "\n"
     )
+
+
+def prompt_retro_meeting(p):
+    """一輪結束後,一位主持人替出勤的員工各寫最多一條教訓。"""
+    facts = {k: p.get(k) for k in ("outcome", "handoffs", "test", "attempts", "pmReview", "fixPlan")}
+    facts["consultations"] = consultations_of(p.get("_piid"))
+    logbook = p.get("logbook")
+    if logbook:
+        facts["logbook"] = logbook
+    return (
+        "你主持一輪 AI 開發流程的回顧會。流程已經結束,你不改任何東西,只留下**下次用得到的教訓**。\n\n"
+        "## 規則\n"
+        "- 每位員工最多一條。沒有值得記的就不寫 —— 空的清單是好答案,湊數的教訓會被每個人帶著上工。\n"
+        "- `lesson` 寫成給那位員工的**命令句**,60 字以內,換一張單也適用。"
+        "不要寫這張單的檔名、編號或故事;那些放 `note`。\n"
+        "- `note` 寫證據:哪一關、哪個欄位、發生什麼事。指不出證據就不要寫這一條。\n"
+        "- `kind`:`avoid` 下次不要這樣做;`keep` 這樣做有效;`process` 是流程或環境的問題,不是員工的錯。\n"
+        "- **環境壞掉不是員工的錯**(CI 沒跑、測試閘起不來、外部漏洞公告)→ 只能記 `process`。\n"
+        "- 下面「已有的教訓」裡有同一件事,就填 `sameAs` = 那一條的 id,不要換句話再寫一條。\n"
+        "- `source`:教訓來自主管(John)改掉或退回的內容填 `john`,其他填 `retro`。\n"
+        "- 若有 AI 改了人寫的備註,檢查它是不是在替自己放寬標準;是的話記一條 `avoid` 給那位員工。\n"
+        "- 測試、PM、根因分析說的話也可能錯:以資料為準,不要照抄他們的結論。\n\n"
+        "## 這一輪\n```json\n%s\n```\n\n## 已有的教訓\n```json\n%s\n```\n"
+        % (_bounded_json(facts, 60_000), _bounded_json({"known": p.get("knownLessons") or []}, 30_000)))
 
 
 def prompt_pm_review(p):
@@ -2153,6 +2214,9 @@ def prompt_pm_review(p):
         "passes without cited evidence; if the SAME gap survived the previous round -> HOLD (do not churn).\n"
         f"Previous round verdict (no-progress detection): {str(_pv(p, 'pmReview'))[:1500]}\n"
         f"Iteration (pmAttempts): {p.get('pmAttempts')}\n"
+        "THREE-VALUED DIMENSIONS: `pass` is true / false / **null**. null = there was no evidence to judge it on "
+        "(the gate did not run, the feature has no UI). Never record 'not proven' as false.\n"
+        "OWNER (required for NOGO):\n" + _OWNER_RULE +
         "Return the verdict JSON (verdict GO|NOGO|HOLD, per-dimension pass+note citing evidence, and if NOGO "
         "a concrete actionable `feedback` naming the exact gap + fix so Implement resolves it in ONE pass)."
     )
@@ -2160,7 +2224,8 @@ def prompt_pm_review(p):
 
 PROMPTS = {"intake": prompt_intake, "diagnose": prompt_diagnose, "fix": prompt_fix, "merge": prompt_merge, "sweep": prompt_sweep, "decide": prompt_decide, "analyze": prompt_analyze, "readmesync": prompt_readmesync, "escalate": prompt_escalate, "rebase": prompt_rebase, "audit": prompt_audit, "pm-review": prompt_pm_review,
            # 重試耗盡後換角色查根因(BPMN 的 RootCause 節點;worker 打 /task/root-cause)。
-           "root-cause": prompt_root_cause}
+           "root-cause": prompt_root_cause,
+           "retro-meeting": prompt_retro_meeting}
 
 # run_claude(verb) 讀 PROMPTS[verb] 與 SCHEMAS[verb]。三件事必須同時對齊,而它們分屬
 # 三處:兩份登記表,加上散在各處的呼叫點。對不上時 KeyError 只在**流程真的跑到那一格**
@@ -2200,7 +2265,7 @@ _verb_registry_check()
 # 現在會在 import 時比對這份名單與分派鏈,漏一個就起不來。
 DETERMINISTIC_TASKS = ("release", "execute", "publish-flow", "implement", "test", "coverage",
                        "uiux-audit", "site", "smoke", "dispose-pr", "consult", "pr-ready",
-                       "scan-stale", "loop-drive")
+                       "scan-stale", "loop-drive", "propose-skill-lesson")
 
 
 
@@ -3916,6 +3981,8 @@ def _invoke_claude_once(prompt, schema, payload, wall, cwd=None):
         sid = env.get("session_id")
         if sid:
             so["_sid"] = sid
+            # 出勤紀錄用:PM 與測試刻意不回 `_sid`(回了會被接續),但要知道是哪一段對話。
+            so["_usage"]["session_id"] = sid
     # Fold this node's transcript into the product's own archive, now that it has one.
     # Here rather than at flow-end because a run that never reaches its end event is
     # exactly the one whose reasoning is worth keeping — and because the next node in
@@ -4077,6 +4144,39 @@ def _confidence_verdict(value, pol):
     return "pass" if float(value) >= float(pol["min"]) else "below"
 
 
+# ── AI 員工的教訓(2026-12-23)──────────────────────────────────────────────────────────
+# worker 派工時帶 `_lessons` = {員工: [教訓]}。注入點在 `_invoke_claude`:每一個 AI 節點、每一種
+# 提示都經過那裡。同一輪裡 AI 自己發起的諮詢不經過 worker,所以記住這一輪最後帶來的那一份。
+_LESSONS_OF = {}
+_CONSULT_AS = {"consult-pm": ("pmreview",), "consult-spec": ("sa", "sd"), "consult-uiux": ("uiux",)}
+
+
+def _lessons_brief(payload):
+    """這位員工上工前要先看的教訓。沒有就是空字串。"""
+    piid = str(payload.get("_piid") or "")
+    got = payload.get("_lessons")
+    if isinstance(got, dict) and got:
+        if len(_LESSONS_OF) > 200:
+            _LESSONS_OF.clear()
+        _LESSONS_OF[piid] = got
+    else:
+        got = _LESSONS_OF.get(piid) if piid else None
+    if not got:
+        return ""
+    node = str(payload.get("_node") or "").strip().lower()
+    rows = [l for r in _CONSULT_AS.get(node, (node,)) for l in (got.get(r) or []) if isinstance(l, dict)]
+    lines, word = [], {"avoid": "不要", "keep": "照做", "process": "留意"}
+    for l in rows[:12]:
+        text = re.sub(r"\s+", " ", str(l.get("lesson") or "")).strip()[:600]
+        if text:
+            lines.append("- 【%s】%s%s" % (word.get(l.get("kind"), "留意"), text,
+                                          "(主管親自指正)" if l.get("source") == "john" else ""))
+    if not lines:
+        return ""
+    return ("## 先看你這個職位的教訓\n這是前幾輪同一個職位留下來的,已經付過代價。動手前逐條對照;"
+            "與這張單的規格衝突時以規格為準,並說明是哪一條。\n" + "\n".join(lines) + "\n\n")
+
+
 def _invoke_claude(prompt, schema, payload, wall, cwd=None):
     """`_invoke_claude_once` plus the confidence/reflection loop.
 
@@ -4087,7 +4187,7 @@ def _invoke_claude(prompt, schema, payload, wall, cwd=None):
     guard = _guarded_runner(img)
     out = None
     try:
-        out = _invoke_claude_core(prompt + _EVALUATOR_RULE + _NO_PROD_WRITES_RULE,
+        out = _invoke_claude_core(_lessons_brief(payload) + prompt + _EVALUATOR_RULE + _NO_PROD_WRITES_RULE,
                                   schema, payload, wall, cwd)
     finally:
         tamper = _restore_runner(img, *guard)
@@ -4929,6 +5029,20 @@ def _bounded_json(business, cap=200_000):
 _CONTEXT_NODES = {"sa", "sd", "uiux", "genflow", "intake"}
 
 
+def _owner_rework_brief(node, payload):
+    """這一關是被退回重做的,不是第一次做:先說清楚退回的原因。"""
+    if node not in ("sa", "sd", "uiux") or str(_pv(payload, "reworkOwner") or "").strip().lower() != node:
+        return ""
+    pm, plan = _obj(_pv(payload, "pmReview")), _obj(_pv(payload, "fixPlan"))
+    why = [str(pm.get("feedback") or "")] if str(pm.get("owner") or "").lower() == node else []
+    if str(plan.get("owner") or "").lower() == node:
+        why += [str(plan.get("rootCause") or "")] + ["- " + str(x) for x in plan.get("steps") or []]
+    why = "\n".join(w for w in why if w.strip())[:12_000]
+    return ("## 這是退回重做\n後面的關卡判定問題出在**你上一次的產出**,不是實作。你上一次的產出在 Input data 的 `%s`。"
+            "只修下面指出的問題,其他維持原樣(編號不要改),並在 `handoff` 說明改了什麼。\n%s\n\n"
+            % ({"sa": "srs", "sd": "sdd", "uiux": "uiuxSpec"}[node], why or "(退回的人沒有寫原因;對照測試報告自己找。)"))
+
+
 def run_claude_generic(payload):
     if not (payload.get("prompt") or "").strip():
         raise RuntimeError("generic executor requires a non-empty `prompt`")
@@ -4940,6 +5054,7 @@ def run_claude_generic(payload):
     # why an SRS so often reads like a standalone tool's spec rather than this product's Nth
     # feature.
     node = str(payload.get("_node") or "").strip().lower()
+    prompt = _owner_rework_brief(node, payload) + prompt
     if node in _CONTEXT_NODES:
         brief = project_brief(payload, _ensure_checkout(payload))
         if brief:
@@ -6066,6 +6181,72 @@ def write_review_artifacts(workdir, slug, payload):
             f.write(body)
         out.append(rel)
     return out
+
+
+# ── 進化提案:一條教訓 → 一張改 skill 的草稿 PR,John 說「合」才生效 ────────────────────────
+_SKILLS_REPO = os.environ.get("SKILLS_REPO", "jrjohn/arcana-skills")
+_SKILL_OF = {"sa": "app-requirements-skill", "sd": "app-requirements-skill",
+             "uiux": "app-uiux-designer.skill", "pmreview": "arcana-pm-skill"}
+_LESSON_HEADING = "## 從經驗學到的(每一條都經過 John 同意)"
+
+
+def _skill_for(role, lesson):
+    """這條教訓該寫進哪一份 skill;那個職位沒有 skill 就是 ""。"""
+    if role == "implement":
+        ui = re.search(r"angular|dashboard|畫面|樣式|元件|css|html|typescript|e2e", lesson, re.I)
+        return "arcana-angular-developer-skill" if ui else "arcana-rust-developer-skill"
+    return _SKILL_OF.get(role, "")
+
+
+def _skill_with_lesson(text, role, lesson, evidence):
+    """在 SKILL.md 尾端那一節加一行。已經有同一句就回 None。"""
+    line = "- **%s**:%s <!-- 證據:%s -->" % (role, lesson, ", ".join(evidence))
+    if lesson in text:
+        return None
+    if _LESSON_HEADING in text:
+        head, tail = text.split(_LESSON_HEADING, 1)
+        m = re.search(r"\n## ", tail)
+        cut = m.start() if m else len(tail)
+        return head + _LESSON_HEADING + tail[:cut].rstrip() + "\n" + line + "\n" + tail[cut:]
+    return text.rstrip() + "\n\n" + _LESSON_HEADING + "\n\n" + line + "\n"
+
+
+def propose_skill_lesson(payload, gh=None):
+    """開一張只加一行的草稿 PR。永遠不自己合:改的是員工的工作說明。"""
+    gh = gh or _gh_json
+    lid, role = payload.get("id"), str(payload.get("role") or "")
+    lesson = re.sub(r"\s+", " ", re.sub(r"<!--|-->|[`<>]", " ", str(payload.get("lesson") or ""))).strip()[:600]
+    evidence = [_safe_seg(e)[:8] for e in (payload.get("evidence") or [])][:8]
+    skill = _skill_for(role, lesson)
+    if not skill or not lesson or not isinstance(lid, int):
+        return {"prUrl": "", "reason": "這個職位沒有自己的 skill,或教訓是空的"}
+    repo, path, branch = _SKILLS_REPO, "%s/SKILL.md" % skill, "lesson/%d" % lid
+    try:
+        base = gh(["api", "repos/%s/git/ref/heads/main" % repo])["object"]["sha"]
+        blob = gh(["api", "repos/%s/contents/%s?ref=%s" % (repo, path, base)])
+        new = _skill_with_lesson(base64.b64decode(blob["content"]).decode("utf-8"), role, lesson, evidence)
+        if new is None:
+            return {"prUrl": "", "reason": "skill 裡已經有這一句"}
+        tree = gh(["api", "-X", "POST", "repos/%s/git/trees" % repo,
+                   "-f", "base_tree=" + gh(["api", "repos/%s/git/commits/%s" % (repo, base)])["tree"]["sha"],
+                   "-f", "tree[][path]=" + path, "-f", "tree[][mode]=100644", "-f", "tree[][type]=blob",
+                   "-f", "tree[][content]=" + new])["sha"]
+        title = "skill(%s): %s" % (role, lesson[:60])
+        commit = gh(["api", "-X", "POST", "repos/%s/git/commits" % repo, "-f", "message=" + title,
+                     "-f", "tree=" + tree, "-f", "parents[]=" + base])["sha"]
+        gh(["api", "-X", "POST", "repos/%s/git/refs" % repo, "-f", "ref=refs/heads/" + branch, "-f", "sha=" + commit])
+        pr = gh(["api", "-X", "POST", "repos/%s/pulls" % repo, "-f", "title=" + title, "-f", "head=" + branch,
+                 "-f", "base=main", "-F", "draft=true", "-f", "body=" + (
+                     "進化圈提議:把這條教訓寫進 `%s` 的工作說明。\n\n> %s\n\n"
+                     "在 %d 輪裡重複出現:%s\n\n只加一行。**要不要生效由你決定**:合併 = 生效,關掉 = 不採用。\n"
+                     % (skill, lesson, len(payload.get("evidence") or []), ", ".join("`%s`" % e for e in evidence)))])
+    except Exception as e:                                       # noqa: BLE001
+        return {"prUrl": "", "reason": "開 PR 失敗:%s" % str(e)[:200]}
+    try:
+        gh(["api", "-X", "POST", "repos/%s/issues/%s/labels" % (repo, pr["number"]), "-f", "labels[]=needs-human-merge"])
+    except Exception as e:                                       # noqa: BLE001
+        print("[agent-task-node] 提案 PR 沒貼到標籤:%s" % str(e)[:160], flush=True)
+    return {"prUrl": pr["html_url"], "skill": skill}
 
 
 def _selftest_gaps(workdir):
@@ -10444,6 +10625,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = scan_stale(payload)   # plain code, no model (see scan_stale)
             elif task == "uiux-audit":
                 result = uiux_audit_flow(payload)
+            elif task == "propose-skill-lesson":
+                result = propose_skill_lesson(payload)   # 確定性:一條教訓一張 PR,等人合
             elif task == "loop-drive":
                 result = loop_drive(payload)   # 排程開輪:從 main 取驅動器來跑(見 loop_drive)
             else:
