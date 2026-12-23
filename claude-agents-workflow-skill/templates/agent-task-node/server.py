@@ -438,15 +438,40 @@ def prompt_readmesync(p):
         "Respond with JSON: updated (bool), changes (list of 'old -> new' strings), reason."
     )
 
+def _checks_howto(pr_url):
+    """How an AI node reads a PR's CI over REST. NOT `gh pr checks` / plain `gh pr view`: both ask
+    GraphQL for statusCheckRollup, which fails as a whole ("Resource not accessible by personal
+    access token") with the token these nodes hold. Same two endpoints as scan_stale."""
+    m = re.search(r"github\.com/([^/]+/[^/]+)/pull/(\d+)", pr_url or "")
+    repo, num = m.groups() if m else ("<owner>/<repo>", "<number>")
+    return (
+        "HOW TO READ THE CHECKS (REST; do NOT use `gh pr checks` or a bare `gh pr view` — this token "
+        "cannot read GraphQL statusCheckRollup and they fail outright):\n"
+        f"  SHA=$(gh api repos/{repo}/pulls/{num} -q .head.sha)\n"
+        f"  gh api \"repos/{repo}/commits/$SHA/status?per_page=100\" "
+        "-q '.statuses[]|[.context,.state,.target_url]|@tsv'   # Jenkins contexts\n"
+        f"  gh api \"repos/{repo}/actions/runs?head_sha=$SHA&per_page=100\" "
+        "-q '.workflow_runs|group_by(.workflow_id)|map(max_by(.run_number))|.[]"
+        "|[.name,.status,.conclusion,.html_url]|@tsv'   # GitHub Actions, newest run per workflow\n"
+        "Together those two lists are the PR's checks. Re-read SHA every time you poll. If ANY of the "
+        "three commands errors, the checks are UNKNOWN — never green, and never 'no checks': report "
+        "the error text.\n"
+        "mergeStateStatus=UNSTABLE while both lists look green means a check outside them (another "
+        "GitHub App) is not passing: not green either.\n"
+    )
+
+
 def prompt_merge(p):
     return (
         f"PR {p.get('prUrl')} reported a green verifying build. "
         "Autonomous-merge policy (ALL verified-green PRs, any type — feature, hardening, dep): "
-        "verify with `gh pr view` and `gh pr checks` that the PR is OPEN, not a draft, has no "
-        "merge conflicts, and EVERY status check listed by `gh pr checks` is green/passing "
+        "verify with `gh pr view <url> --json state,isDraft,mergeable,mergeStateStatus` and the two "
+        "check lists below that the PR is OPEN, not a draft, has no "
+        "merge conflicts, and EVERY status check in those lists is green/passing "
         "(treat ALL checks as required, not just one). For repos with no checks configured, "
         "an empty check list is not 'all green' — say so and take no action.\n"
-        "A CHECK THAT IS ABSENT IS NOT A CHECK THAT PASSED. `gh pr checks` lists what REPORTED; "
+        + _checks_howto(p.get("prUrl")) +
+        "A CHECK THAT IS ABSENT IS NOT A CHECK THAT PASSED. Those lists show what REPORTED; "
         "a pipeline that never woke up contributes no row at all, so 'every row is green' can be "
         "true of a PR that nothing built. Observed 2026-08-13 on arcana-ai-bpm #207: only "
         "`mvn package (BPMN codegen)` reported, all three Jenkins contexts were missing entirely, "
@@ -467,10 +492,10 @@ def prompt_merge(p):
         "But blind waiting is the wrong fix, because a pending status with nothing running is a "
         "DIFFERENT situation from one with a build in flight, and only the second one resolves "
         "itself. So decide which you are in, mechanically:\n"
-        "  1. `gh pr checks <url> --json name,state,link` — take the `link` of each pending "
+        "  1. In the commit-status list above, take the `target_url` (last column) of each pending "
         "     check. It is the Jenkins build URL that owns that status.\n"
-        "  2. `curl -s -u admin:admin \"<link>/api/json\"` and read `building`.\n"
-        "     The link says `localhost:8079` because Jenkins wrote it from the host's point of "
+        "  2. `curl -s -u admin:admin \"<target_url>/api/json\"` and read `building`.\n"
+        "     The URL says `localhost:8079` because Jenkins wrote it from the host's point of "
         "     view. From inside this container localhost is this container — swap the host part "
         "     for `host.docker.internal:8079` (verified reachable 2026-08-03; "
         "     `aibpm-jenkins:8080` also works). Leaving it as localhost gives a connection "
@@ -593,11 +618,12 @@ def prompt_rebase(p):
         "STEP 3 — `git rebase origin/<base>` (origin/main). Resolve only mechanical/trivial conflicts; "
         "on any real conflict return rebased=false, ciStatus='conflict', stop.\n"
         "STEP 4 — push with `git push --force-with-lease` (NEVER plain --force).\n"
-        f"STEP 5 — wait for the re-triggered CI to settle: poll `gh pr checks {pr}` until no check is "
-        "pending (give it up to ~20 min).\n"
+        "STEP 5 — wait for the re-triggered CI to settle: poll the check lists (commands below) until "
+        "no check is pending (give it up to ~20 min).\n"
         "Return rebased (bool), ciStatus ('green' if every check passed, 'red' if any failed, 'pending' "
         "if still running at timeout, else 'diverged'/'conflict'), and a short reason. An INDEPENDENT "
-        "auditor will re-verify everything — report facts honestly."
+        "auditor will re-verify everything — report facts honestly.\n"
+        + _checks_howto(pr)
     )
 
 
@@ -610,11 +636,11 @@ def prompt_audit(p):
         "executor's word means nothing.\n"
         f"CHECK 1 — `gh pr view {pr} --json state,isDraft,mergeable,mergeStateStatus`: must be OPEN, "
         "not draft, mergeable=MERGEABLE, mergeStateStatus CLEAN or UNSTABLE (not DIRTY/BEHIND/BLOCKED).\n"
-        f"CHECK 2 — `gh pr checks {pr}`: every expected per-pipeline status context must be BOTH "
+        f"CHECK 2 — CI checks (commands below): every expected per-pipeline status context must be BOTH "
         "PRESENT AND green. For arcana-ai-bpm that means `ci/rust` AND `ci/angular`. Do NOT rely on "
         "the shared `continuous-integration/jenkins/pr-merge` (whichever pipeline finishes last "
         "overwrites it).\n"
-        "  · ABSENT IS NOT GREEN. `gh pr checks` lists what REPORTED — a pipeline that never woke "
+        "  · ABSENT IS NOT GREEN. The two lists show what REPORTED — a pipeline that never woke "
         "up contributes no row, so 'every row is green' is trivially true of a PR nothing built, "
         "and GitHub's mergeStateStatus says CLEAN because it too only weighs what reported. "
         "Observed on #207 (2026-08-13): one row present, three Jenkins contexts missing, CLEAN. "
@@ -628,7 +654,8 @@ def prompt_audit(p):
         "change, nothing extra dragged in by the rebase. If the diff grew unexpected content -> REJECTED.\n"
         "Return decision = APPROVED (all three pass) | PENDING (checks still running) | REJECTED (any "
         "check red, not mergeable, or unclean rebase), plus a concise reason citing what you actually "
-        "observed — not what the executor claimed."
+        "observed — not what the executor claimed.\n"
+        + _checks_howto(pr)
     )
 
 
@@ -9627,6 +9654,11 @@ def block_for_security(pr_url, reason):
 # If the unstick-flow could not fix it, the next scan would otherwise see the same stuck PR
 # and start another flow every scan — the same loop shape as the 2026-09-13 ci-flow storm.
 # A new push to the PR or a new commit on main makes it eligible again.
+#
+# 2026-12-23: checks come from REST (commit statuses + Actions runs), not GraphQL
+# statusCheckRollup — a fine-grained PAT cannot read that field and gh then fails the WHOLE
+# `pr list`. That failure used to be reported as "no open PRs", so the scan looked healthy while
+# seeing nothing. Now any failed query makes the result `ok: false` / "scan FAILED: ...".
 UNSTICK_ENGINE = os.environ.get("ENGINE_URL", "http://aaf-kogito-bpmn:8080").rstrip("/")
 UNSTICK_REPOS = [r.strip() for r in os.environ.get("UNSTICK_SCAN_REPOS", "jrjohn/arcana-ai-bpm").split(",") if r.strip()]
 UNSTICK_MAX_START = int(os.environ.get("UNSTICK_SCAN_MAX_START", "2"))
@@ -9638,7 +9670,7 @@ _CHECK_PENDING = ("PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "RE
 
 
 def _check_buckets(rollup):
-    """(failing, pending) counts from gh's statusCheckRollup (CheckRun and StatusContext)."""
+    """(failing, pending) counts from commit statuses ({state}) and Actions runs ({status, conclusion})."""
     fail = pend = 0
     for c in rollup or []:
         state = (c.get("conclusion") or c.get("state") or "").upper()
@@ -9652,13 +9684,43 @@ def _check_buckets(rollup):
     return fail, pend
 
 
-def _stale_verdict(pr, behind_by):
+def _rest_all(gh, path, key):
+    """Every item of a paged REST list. A reply without the list, or a short one, is an error."""
+    items, page = [], 1
+    while True:
+        d = gh(["api", "%s%sper_page=100&page=%d" % (path, "&" if "?" in path else "?", page)])
+        got = d.get(key) if isinstance(d, dict) else None
+        if not isinstance(got, list):
+            raise RuntimeError("%s: reply has no '%s' list" % (path, key))
+        items += got
+        total = int(d.get("total_count") or 0)
+        if len(items) >= total:
+            return items
+        if not got:
+            raise RuntimeError("%s: got %d of %d" % (path, len(items), total))
+        page += 1
+
+
+def _head_checks(gh, repo, sha):
+    """Checks on one commit: commit statuses (Jenkins) + the newest Actions run of each workflow
+    (an older run of the same workflow is superseded, its result no longer counts)."""
+    checks = [{"state": s.get("state")}
+              for s in _rest_all(gh, "repos/%s/commits/%s/status" % (repo, sha), "statuses")]
+    newest = {}
+    for r in _rest_all(gh, "repos/%s/actions/runs?head_sha=%s" % (repo, sha), "workflow_runs"):
+        cur = newest.get(r.get("workflow_id"))
+        if cur is None or (r.get("run_number") or 0) > (cur.get("run_number") or 0):
+            newest[r.get("workflow_id")] = r
+    return checks + [{"status": r.get("status"), "conclusion": r.get("conclusion")} for r in newest.values()]
+
+
+def _stale_verdict(pr, behind_by, checks):
     """None = stale-stuck (start a flow); otherwise the reason to skip."""
     if pr.get("isDraft"):
         return "draft"
     if not behind_by or behind_by < 1:
         return "up to date with base"
-    fail, pend = _check_buckets(pr.get("statusCheckRollup"))
+    fail, pend = _check_buckets(checks)
     if fail == 0:
         return "no failing check" + (" (%d pending)" % pend if pend else "")
     if pend:
@@ -9711,31 +9773,38 @@ def scan_stale(payload, gh=_scan_gh_json, engine=_engine, now=None):
         active_urls = {i.get("prUrl") for i in (active or []) if isinstance(i, dict)}
     except Exception as e:
         # Cannot tell what is already running -> start nothing (a duplicate costs AI rebases).
-        return {"started": 0, "reason": "engine unreachable, nothing started: %s" % e}
+        reason = "engine unreachable, nothing started: %s" % e
+        print("[scan-stale] scan FAILED: %s" % reason[:300], flush=True)
+        return {"ok": False, "started": 0, "reason": "scan FAILED: " + reason, "errors": [reason]}
     state = _unstick_state_load(now)
     started, lines, errors = 0, [], []
     for repo in UNSTICK_REPOS:
         try:
             prs = gh(["pr", "list", "--repo", repo, "--state", "open", "--limit", "100", "--json",
-                      "number,url,isDraft,mergeStateStatus,headRefOid,baseRefName,statusCheckRollup"])
+                      "number,url,isDraft,mergeStateStatus,headRefOid,baseRefName"])
+            if not isinstance(prs, list):
+                raise RuntimeError("gh pr list returned no list")
         except Exception as e:
-            errors.append(str(e))
+            errors.append("%s: %s" % (repo, e))
             continue
         base_sha = {}
-        for pr in prs or []:
+        for pr in prs:
             n, url = pr.get("number"), pr.get("url")
+            checks = []
             try:
                 if pr.get("isDraft"):
                     behind = 0
                 else:
                     base = pr.get("baseRefName") or "main"
                     cmp = gh(["api", "repos/%s/compare/%s...%s" % (repo, base, pr.get("headRefOid"))])
-                    behind = int((cmp or {}).get("behind_by") or 0)
-                    base_sha[base] = ((cmp or {}).get("base_commit") or {}).get("sha", "")
+                    behind = int(cmp["behind_by"])
+                    base_sha[base] = (cmp.get("base_commit") or {}).get("sha", "")
+                    if behind > 0:   # up to date = skipped whatever its checks say
+                        checks = _head_checks(gh, repo, pr.get("headRefOid"))
             except Exception as e:
-                errors.append("#%s: %s" % (n, e))
+                errors.append("#%s: %s: %s" % (n, type(e).__name__, e))
                 continue
-            why = _stale_verdict(pr, behind)
+            why = _stale_verdict(pr, behind, checks)
             if why is None and url in active_urls:
                 why = "unstick-flow already active"
             key = "%s@%s@%s" % (url, pr.get("headRefOid"), base_sha.get(pr.get("baseRefName") or "main", ""))
@@ -9760,11 +9829,15 @@ def scan_stale(payload, gh=_scan_gh_json, engine=_engine, now=None):
                 continue
             lines.append("#%s skip: %s" % (n, why))
     _unstick_state_save(state)
-    reason = "; ".join(lines) or "no open PRs"
+    lines.sort(key=lambda x: " skip: " in x)   # started/failed first: the log and the worker cut long text
     if errors:
-        reason += " | errors: " + "; ".join(errors[:3])
+        reason = "scan FAILED: %d error(s): %s" % (len(errors), "; ".join(errors[:3]))
+        if lines:
+            reason += " | the rest: " + "; ".join(lines)
+    else:
+        reason = "; ".join(lines) or "no open PRs"
     print("[scan-stale] started=%d %s" % (started, reason[:300]), flush=True)
-    return {"started": started, "reason": reason, "errors": errors}
+    return {"ok": not errors, "started": started, "reason": reason, "errors": errors}
 # --- Runaway guard (2026-09-14): email on give-up + token-burn early warning ---
 # Weekend incident: angular/node main went red, every ci-flow rebuild spawned yet
 # another ci-flow, and ~11M output tokens were burned on the operator's personal plan for
