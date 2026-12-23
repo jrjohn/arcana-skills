@@ -4157,6 +4157,11 @@ _LOGBOOK_SCHEMA = {"type": "array", "maxItems": 20, "items": {"type": "object", 
     "content": {"type": "string"},
     "status": {"type": "string", "enum": ["open", "done", "decision", "dropped"]},
     "evidence": {"type": "array", "items": {"type": "string"}}}, "required": ["op"]}}
+# 備註與交件是給主管看的(也會發佈到文件中心)。2026-12-23 第一輪實跑,七段備註有六段是英文。
+_LANGUAGE_RULE = (
+    "## 用什麼語言寫\n"
+    "寫給人看的文字(備註、交接摘要、理由、說明、需求與設計的敘述)**一律用繁體中文(台灣)**,句子短一點。"
+    "欄位名、列舉值(例如 GO / NOGO / HOLD)、代號、檔名、指令、程式碼、錯誤訊息照原文。\n")
 _LOGBOOK_RULE = (
     "## 流程備註怎麼用\n"
     "- `process_notes` 是跟著這張單走的備註,人和 AI 都能改。開工前先讀;`status` 是 `decision` 的照做,"
@@ -4190,13 +4195,25 @@ def _with_books(prompt, schema, payload):
             sch["properties"]["_logbook"] = _LOGBOOK_SCHEMA
             schema = json.dumps(sch)
             parts.append(_LOGBOOK_RULE)
+            parts.append(_LANGUAGE_RULE)
     return (prompt + "\n\n" + "\n".join(parts) if parts else prompt), schema
+
+
+def _total_usage(used):
+    """一次請求裡叫了好幾次模型 → 加總;`session_id` 取最貴的那一段(要找對話時最可能要看的)。"""
+    top = max(used, key=lambda u: u.get("cost_usd") or 0)
+    return {"model": top.get("model"), "session_id": top.get("session_id"), "calls": len(used),
+            "input": sum(u.get("input") or 0 for u in used), "output": sum(u.get("output") or 0 for u in used),
+            "cost_usd": round(sum(u.get("cost_usd") or 0 for u in used), 6)}
 
 
 def _keep_note_edits(out, payload):
     """把 AI 對備註的修改從結果拿出來,放進這次請求的籃子(`do_POST` 會放回最後的回覆)。
 
     有些動詞自己組回覆(implement 只取 summary),不這樣做修改就會在半路不見。"""
+    used = payload.get("_usages")
+    if isinstance(used, list) and isinstance(out, dict) and isinstance(out.get("_usage"), dict):
+        used.append(out["_usage"])
     edits = out.pop("_logbook", None) if isinstance(out, dict) else None
     basket = payload.get("_note_edits")
     if isinstance(edits, list) and isinstance(basket, list):
@@ -10652,7 +10669,7 @@ class Handler(BaseHTTPRequestHandler):
                                         "preflight": pf, "ran": False})
             print("[agent-task-node] preflight ok: %s" % "; ".join(pf["checks"]), flush=True)
 
-        payload["_note_edits"] = []
+        payload["_note_edits"], payload["_usages"] = [], []
         try:
             if task == "release":
                 result = run_release(payload)
@@ -10740,6 +10757,10 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             if payload["_note_edits"] and isinstance(result, dict):
                 result = dict(result, _logbook=payload["_note_edits"])
+            # 自己組回覆的動詞(implement、test、root-cause)會弄丟用量,出勤紀錄就少了最貴的一關。
+            # 放在 `_account` 之後:那個告警照舊只看單次。花費帳本從 console 算,不會重複。
+            if isinstance(result, dict) and payload["_usages"] and not result.get("_usage"):
+                result = dict(result, _usage=_total_usage(payload["_usages"]))
             self._send(200, result)
         except subprocess.TimeoutExpired:
             self._send(504, {"error": "task timeout"})
