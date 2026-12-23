@@ -82,11 +82,19 @@ check("PM 看得到備註與案卷", "標誌要看得到" in prompt and "三條�
 check("PM 的判定照舊,修改也交得回去", out["verdict"] == "GO" and out["_logbook"] == [EDIT] and "owner" in schema["properties"], out)
 
 # ⑤ 自己組回覆的動詞(implement 只取 summary):修改不會在半路不見
-m.implement_flow = lambda payload: (m._invoke_claude("p", "{}", dict(payload, add_dirs=[]), 1), {"prUrl": "u"})[1]
+def implement(payload):                       # 叫兩次模型,然後自己組一份沒有用量的回覆
+    for _ in range(2):
+        m._invoke_claude("p", "{}", dict(payload, add_dirs=[]), 1)
+    return {"prUrl": "u"}
+
+
+m.implement_flow = implement
 m.preflight = lambda payload: {"ok": True, "checks": [], "reason": ""}
-answer = {"summary": "s", "_logbook": [EDIT, EDIT, "壞的"]}
+answer = {"summary": "s", "_logbook": [EDIT, EDIT, "壞的"], "_usage": {"cost_usd": 1.5, "session_id": "s1", "output": 10}}
 out = post("implement", {"_node": "implement", "design": {"process_notes": NOTES}})
-check("implement 的修改交得回去,重複與壞的去掉", out == {"prUrl": "u", "_logbook": [EDIT]}, out)
+check("implement 的修改交得回去,重複與壞的去掉", out["prUrl"] == "u" and out["_logbook"] == [EDIT], out)
+check("最貴的那一關,花費與對話編號不會弄丟", (out["_usage"]["cost_usd"], out["_usage"]["session_id"], out["_usage"]["calls"]) == (3.0, "s1", 2), out)
+check("有備註的流程,寫給人看的字用中文", "一律用繁體中文" in m._with_books("p", "{\"properties\":{}}", {"process_notes": NOTES})[0])
 
 # ⑥ 上一個請求的修改不會跑到下一個
 answer = {"brief": "ok"}
