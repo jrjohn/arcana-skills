@@ -96,6 +96,10 @@ check("每個請求各自一個籃子", "_logbook" not in post("execute", {"_nod
 big = {"process_notes": {"entries": [{"entryId": "e", "content": "重" * 3000}]}, "junk": ["x" * 5000] * 60}
 check("放不下時先砍別的,不砍備註", "重" * 3000 in m._bounded_json(big))
 
+# ⑧ 狀態的名字要和 AI-BPM 收的一模一樣(domain.rs / process-logbook.model.ts),不然「不做」寫不進去
+check("狀態名稱與 AI-BPM 相同", m._LOGBOOK_SCHEMA["items"]["properties"]["status"]["enum"] == ["open", "done", "decision", "dropped"])
+check("回顧會的提示帶得到備註變更", "把甲改成乙" in m.prompt_retro_meeting({"_piid": "none", "logbook": {"noteChanges": [{"after": {"content": "把甲改成乙"}}]}}))
+
 srv.shutdown()
 for f in fails:
     print("  ✗", f)
