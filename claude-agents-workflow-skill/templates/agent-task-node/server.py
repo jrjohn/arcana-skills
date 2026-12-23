@@ -178,10 +178,11 @@ SCHEMAS = {
     "merge": {
         "type": "object",
         "properties": {
-            "merged": {"type": "boolean"},
+            "ready": {"type": "boolean"},
+            "sha": {"type": "string"},
             "reason": {"type": "string"},
         },
-        "required": ["merged"],
+        "required": ["ready", "sha", "reason"],
     },
     "sweep": {
         "type": "object",
@@ -509,9 +510,11 @@ def prompt_merge(p):
         "     nobody is going to update is a real finding, and sitting on it hides it.\n"
         "Give up early and report if any check turns FAILING, the PR closes, or the wait "
         "expires ('still pending after 20 min' is a real answer, not a failure).\n\n"
-        "Merge with: `gh pr merge <url> --squash --delete-branch`. Do NOT merge if any check is "
-        "FAILING, the PR is draft/closed/already-merged, or there are conflicts. "
-        "Return whether you merged and why/why not — and if you waited, say how long."
+        "DO NOT MERGE IT YOURSELF — your GitHub token is read-only, so `gh pr merge` can only fail. "
+        "You judge; the server re-checks and merges. Return `ready` (true only if every rule above "
+        "holds; false if any check is FAILING/PENDING/missing, the PR is draft/closed/already merged, "
+        "or there are conflicts), `sha` = the full 40-character head SHA whose checks you read, and "
+        "`reason` = why/why not — and if you waited, say how long."
     )
 
 def prompt_sweep(p):
@@ -9704,7 +9707,7 @@ def _rest_all(gh, path, key):
 def _head_checks(gh, repo, sha):
     """Checks on one commit: commit statuses (Jenkins) + the newest Actions run of each workflow
     (an older run of the same workflow is superseded, its result no longer counts)."""
-    checks = [{"state": s.get("state")}
+    checks = [{"state": s.get("state"), "context": s.get("context")}
               for s in _rest_all(gh, "repos/%s/commits/%s/status" % (repo, sha), "statuses")]
     newest = {}
     for r in _rest_all(gh, "repos/%s/actions/runs?head_sha=%s" % (repo, sha), "workflow_runs"):
@@ -9712,6 +9715,83 @@ def _head_checks(gh, repo, sha):
         if cur is None or (r.get("run_number") or 0) > (cur.get("run_number") or 0):
             newest[r.get("workflow_id")] = r
     return checks + [{"status": r.get("status"), "conclusion": r.get("conclusion")} for r in newest.values()]
+
+
+# 每個 PR 都一定要回報的 Jenkins 檢查(與 prompt_merge 寫的是同一份事實)。GitHub 只看「有回報的」,
+# 所以少一條會長得像全綠(2026-08-13 #207)—— 這裡點名,少了就不合。
+_MERGE_EXPECTED = {"jrjohn/arcana-ai-bpm": ("ci/rust", "ci/angular")}
+
+
+def server_merge(pr_url, judged, gh=None):
+    """merge 動詞的最後一步:AI 說可以合,由 server 核對後自己合。
+
+    2026-12-20 起 AI 的 GH_TOKEN 是唯讀的(3A-1),而 merge 動詞還是叫 AI 去跑 `gh pr merge` ——
+    12-22 #1104 全部過關卻死在權限不足,自動合併從那天起一次都沒成功過。AI 不需要寫的權限:
+    它判斷,server 用自己的 GH_TOKEN 動手。
+
+    AI 的 ready 是必要條件,不是充分條件。這裡重讀 GitHub 上的事實:PR 開著、不是草稿、沒有衝突、
+    head 還是 AI 看過的那個 commit、檢查一條不缺而且全綠。任何一項讀不到 = 不合。合併時帶 `sha`,
+    讀完之後才被推新 commit 的話由 GitHub 拒絕(409)。"""
+    gh = gh or _gh_json
+    judged = judged if isinstance(judged, dict) else {}
+    why = str(judged.get("reason") or "")
+
+    def done(merged, reason):
+        out = {k: v for k, v in judged.items() if k not in ("ready", "sha", "merged", "reason")}
+        out.update(merged=merged, reason=reason + (" | AI: " + why if why else ""))
+        print("[server-merge] %s merged=%s %s" % (pr_url, merged, reason[:200]), flush=True)
+        return out
+
+    m = re.fullmatch(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)/?", str(pr_url or "").strip())
+    if not m:
+        return done(False, "Not merged: unreadable PR url %r" % (pr_url,))
+    repo, num = m.groups()
+    if judged.get("ready") is not True:
+        return done(False, "Not merged: the review did not say ready")
+    try:
+        # GitHub 要幾秒才算得出 mergeable;null = 還沒算好,不是沒衝突。
+        for i in range(6):
+            pr = gh(["api", "repos/%s/pulls/%s" % (repo, num)]) or {}
+            if pr.get("merged") or pr.get("state") != "open" or pr.get("mergeable") is not None:
+                break
+            time.sleep(5)
+        head = pr.get("head") or {}
+        sha = str(head.get("sha") or "")
+        if pr.get("merged"):
+            return done(True, "Already merged")
+        if pr.get("state") != "open":
+            return done(False, "Not merged: PR is %s" % pr.get("state"))
+        if pr.get("draft") is not False:
+            return done(False, "Not merged: PR is a draft")
+        if pr.get("mergeable") is not True:
+            return done(False, "Not merged: mergeable=%s (conflicts, or GitHub has not computed it)" % pr.get("mergeable"))
+        if not sha or sha != str(judged.get("sha") or "").strip():
+            return done(False, "Not merged: head is %s, the reviewed commit was %s" % (sha[:12], judged.get("sha")))
+        checks = _head_checks(gh, repo, sha)
+        fail, pend = _check_buckets(checks)
+        if not checks or fail or pend:
+            return done(False, "Not merged: checks on %s: %d total, %d failing, %d pending"
+                        % (sha[:12], len(checks), fail, pend))
+        green = {c.get("context") for c in checks if str(c.get("state") or "").lower() == "success"}
+        missing = [c for c in _MERGE_EXPECTED.get(repo, ()) if c not in green]
+        if missing:
+            return done(False, "Not merged: expected checks missing: %s" % ", ".join(missing))
+        # UNSTABLE = 上面兩份清單以外還有檢查(別的 GitHub App)沒過。
+        if str(pr.get("mergeable_state") or "") != "clean":
+            return done(False, "Not merged: mergeable_state=%s" % pr.get("mergeable_state"))
+        r = gh(["api", "-X", "PUT", "repos/%s/pulls/%s/merge" % (repo, num),
+                "-f", "merge_method=squash", "-f", "sha=" + sha]) or {}
+        if r.get("merged") is not True:
+            return done(False, "Not merged: GitHub said %s" % str(r.get("message"))[:200])
+    except Exception as e:                                       # noqa: BLE001
+        return done(False, "Not merged: %s" % str(e)[:200])
+    # 分支沒刪掉不影響合併的事實。跨 repo(fork)的分支不是我們的,不碰。
+    if (head.get("repo") or {}).get("full_name") == repo and head.get("ref"):
+        try:
+            gh(["api", "-X", "DELETE", "repos/%s/git/refs/heads/%s" % (repo, head["ref"])])
+        except Exception as e:                                   # noqa: BLE001
+            print("[server-merge] branch not deleted: %s" % str(e)[:200], flush=True)
+    return done(True, "Merged %s" % sha[:12])
 
 
 def _stale_verdict(pr, behind_by, checks):
@@ -10061,6 +10141,8 @@ class Handler(BaseHTTPRequestHandler):
                         result = {"merged": False, "reason": _why}
                 if result is None:
                     result = run_claude(task, payload)
+                    if task == "merge" and not STUB:   # 測試模式不碰真的 GitHub
+                        result = server_merge(payload.get("prUrl", ""), result)
             try:
                 _account(task, payload, result)
             except Exception as ge:  # the alarm must never break a task response
