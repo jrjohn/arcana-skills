@@ -2107,7 +2107,10 @@ def prompt_retro_meeting(p):
         "- **環境壞掉不是員工的錯**(CI 沒跑、測試閘起不來、外部漏洞公告)→ 只能記 `process`。\n"
         "- 下面「已有的教訓」裡有同一件事,就填 `sameAs` = 那一條的 id,不要換句話再寫一條。\n"
         "- `source`:教訓來自主管(John)改掉或退回的內容填 `john`,其他填 `retro`。\n"
-        "- 若有 AI 改了人寫的備註,檢查它是不是在替自己放寬標準;是的話記一條 `avoid` 給那位員工。\n"
+        "- `logbook.noteChanges` 是備註的每一次變更,`logbook.submissions` 是每一關每一次交件。"
+        "後一關改掉前一關寫的、同一關重做了好幾次,都是線索。\n"
+        "- 有 AI 改了人寫的段落(同一個 `entryId`,前一筆是 `human`、這一筆是 `ai`),檢查它是不是在替自己放寬標準;"
+        "是的話記一條 `avoid` 給那位員工。人改掉 AI 寫的,那就是標準答案。\n"
         "- 測試、PM、根因分析說的話也可能錯:以資料為準,不要照抄他們的結論。\n\n"
         "## 這一輪\n```json\n%s\n```\n\n## 已有的教訓\n```json\n%s\n```\n"
         % (_bounded_json(facts, 60_000), _bounded_json({"known": p.get("knownLessons") or []}, 30_000)))
@@ -4152,12 +4155,12 @@ _LOGBOOK_SCHEMA = {"type": "array", "maxItems": 20, "items": {"type": "object", 
     "op": {"type": "string", "enum": ["add", "edit", "delete"]},
     "entryId": {"type": "string"}, "baseVersion": {"type": "integer"},
     "content": {"type": "string"},
-    "status": {"type": "string", "enum": ["open", "done", "decision", "wont_do"]},
+    "status": {"type": "string", "enum": ["open", "done", "decision", "dropped"]},
     "evidence": {"type": "array", "items": {"type": "string"}}}, "required": ["op"]}}
 _LOGBOOK_RULE = (
     "## 流程備註怎麼用\n"
     "- `process_notes` 是跟著這張單走的備註,人和 AI 都能改。開工前先讀;`status` 是 `decision` 的照做,"
-    "`wont_do` 的不要再撿起來。\n"
+    "`dropped`(決定不做)的不要再撿起來。\n"
     "- **下一關需要知道、而你的交件裡沒有欄位放的事**(發現的限制、你做的決定、還沒解決的問題),"
     "用回覆的 `_logbook` 新增一段;一件事一段,三句話以內。沒有就不要寫,也不要把交件內容再抄一遍。\n"
     "- 現有段落過時或寫錯了就 `edit` 它(帶 `entryId` 與你看到的 `version` 當 `baseVersion`),不要另寫一段打架的。\n"
