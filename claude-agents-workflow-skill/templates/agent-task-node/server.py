@@ -4144,6 +4144,62 @@ def _confidence_verdict(value, pol):
     return "pass" if float(value) >= float(pol["min"]) else "below"
 
 
+# ── 流程備註與案卷(2026-12-23)────────────────────────────────────────────────────────
+# worker 派工時附 `process_notes`(這張單的備註最新版)與 `case_file`(前面各關最新一次交件),
+# 放在 payload 本身、`data` 或 `design` 裡。AI 對備註的修改放在回覆的 `_logbook`,由 worker 寫進去。
+# 有 `process_notes` = 那邊收得下修改;沒有就完全照舊。
+_LOGBOOK_SCHEMA = {"type": "array", "maxItems": 20, "items": {"type": "object", "properties": {
+    "op": {"type": "string", "enum": ["add", "edit", "delete"]},
+    "entryId": {"type": "string"}, "baseVersion": {"type": "integer"},
+    "content": {"type": "string"},
+    "status": {"type": "string", "enum": ["open", "done", "decision", "wont_do"]},
+    "evidence": {"type": "array", "items": {"type": "string"}}}, "required": ["op"]}}
+_LOGBOOK_RULE = (
+    "## 流程備註怎麼用\n"
+    "- `process_notes` 是跟著這張單走的備註,人和 AI 都能改。開工前先讀;`status` 是 `decision` 的照做,"
+    "`wont_do` 的不要再撿起來。\n"
+    "- **下一關需要知道、而你的交件裡沒有欄位放的事**(發現的限制、你做的決定、還沒解決的問題),"
+    "用回覆的 `_logbook` 新增一段;一件事一段,三句話以內。沒有就不要寫,也不要把交件內容再抄一遍。\n"
+    "- 現有段落過時或寫錯了就 `edit` 它(帶 `entryId` 與你看到的 `version` 當 `baseVersion`),不要另寫一段打架的。\n"
+    "- 標 `done` 必須附 `evidence`(合併的 PR、量到的結果);沒有證據就維持 `open`。\n"
+    "- 改人寫的段落時,**不可以放寬他的要求**來讓自己過關;有疑問就新增一段問題。\n")
+
+
+def _books_of(payload):
+    """payload 裡的兩本:(process_notes, case_file);沒有的是 None。"""
+    for box in (payload, payload.get("data"), payload.get("design")):
+        if isinstance(box, dict) and ("process_notes" in box or "case_file" in box):
+            return box.get("process_notes"), box.get("case_file")
+    return None, None
+
+
+def _with_books(prompt, schema, payload):
+    """(提示, 合約) 加上兩本簿子。內容已經在提示裡(通用節點與實作的 JSON)就不放第二份。"""
+    notes, case = _books_of(payload)
+    parts = []
+    if case and '"case_file"' not in prompt:
+        parts.append("## 案卷:前面各關最新一次交件\n```json\n%s\n```\n" % _bounded_json({"case_file": case}, 60_000))
+    if isinstance(notes, dict):
+        if notes.get("entries") and '"process_notes"' not in prompt:
+            parts.append("## 流程備註\n```json\n%s\n```\n" % _bounded_json({"process_notes": notes}, 25_000))
+        sch = json.loads(schema)
+        if "unavailable" not in notes and isinstance(sch.get("properties"), dict):
+            sch["properties"]["_logbook"] = _LOGBOOK_SCHEMA
+            schema = json.dumps(sch)
+            parts.append(_LOGBOOK_RULE)
+    return (prompt + "\n\n" + "\n".join(parts) if parts else prompt), schema
+
+
+def _keep_note_edits(out, payload):
+    """把 AI 對備註的修改從結果拿出來,放進這次請求的籃子(`do_POST` 會放回最後的回覆)。
+
+    有些動詞自己組回覆(implement 只取 summary),不這樣做修改就會在半路不見。"""
+    edits = out.pop("_logbook", None) if isinstance(out, dict) else None
+    basket = payload.get("_note_edits")
+    if isinstance(edits, list) and isinstance(basket, list):
+        basket.extend(e for e in edits if isinstance(e, dict) and e not in basket)
+
+
 # ── AI 員工的教訓(2026-12-23)──────────────────────────────────────────────────────────
 # worker 派工時帶 `_lessons` = {員工: [教訓]}。注入點在 `_invoke_claude`:每一個 AI 節點、每一種
 # 提示都經過那裡。同一輪裡 AI 自己發起的諮詢不經過 worker,所以記住這一輪最後帶來的那一份。
@@ -4193,6 +4249,7 @@ def _invoke_claude(prompt, schema, payload, wall, cwd=None):
         tamper = _restore_runner(img, *guard)
         if tamper and isinstance(out, dict):
             out["_runnerTamper"] = tamper
+    _keep_note_edits(out, payload)
     return out
 
 
@@ -4737,6 +4794,7 @@ def run_claude(task, payload):
     schema = json.dumps(SCHEMAS[task])
     prompt = _with_memory(PROMPTS[task](payload), payload)
     wall = 1800 if task in ("fix", "pm-review") else TIMEOUT
+    prompt, schema = _with_books(prompt, schema, payload)
     return _invoke_claude(prompt, schema, payload, wall)
 
 
@@ -4957,6 +5015,8 @@ SPEC_BEARING = (
     # `rework_feedback` (the PM's verdict) has been on this list from the start. This is the
     # same kind of input from the other gate.
     "test_feedback",
+    # 流程備註:人寫的決定與限制(worker 那邊已有字數上限)。
+    "process_notes",
 )
 
 
@@ -5060,7 +5120,7 @@ def run_claude_generic(payload):
         if brief:
             prompt = prompt + "\n" + brief
         prompt = prompt + consult_brief(payload)
-    schema = json.dumps(_generic_schema(payload))
+    prompt, schema = _with_books(prompt, json.dumps(_generic_schema(payload)), payload)
     slug = str(_pv(payload, "slug") or "")
     proto_wd = _ensure_checkout(payload) if node == "uiux" and _SPEC_SLUG_RE.fullmatch(slug) else None
     if not proto_wd:
@@ -6465,6 +6525,7 @@ def implement_flow(payload):
                             "description": "交接摘要(≤20 行):完成什麼 / 關鍵決定與理由 / 下一節點需要注意什麼"}},
             "required": ["summary", "handoff"]}
         schema = json.dumps(sch) if not isinstance(sch, str) else sch
+        full_prompt, schema = _with_books(full_prompt, schema, payload)
         _ensure_claude_config()           # skip-permissions needs ~/.claude.json present
         cp = dict(payload)
         cp["skip_permissions"] = True     # bounded: throwaway clone in a sandbox
@@ -7210,6 +7271,7 @@ def _gen_testcases(payload):
                          "properties": {"testcasesMjs": {"type": "string"}},
                          "required": ["testcasesMjs"]})
     prompt += _api_grounding_block(payload)
+    prompt, schema = _with_books(prompt, schema, payload)
     try:
         # 600s: generating a full Playwright module from a large diff regularly exceeds
         # 300s (and a silent None here demotes the run to the org REGRESSION set, whose
@@ -10587,6 +10649,7 @@ class Handler(BaseHTTPRequestHandler):
                                         "preflight": pf, "ran": False})
             print("[agent-task-node] preflight ok: %s" % "; ".join(pf["checks"]), flush=True)
 
+        payload["_note_edits"] = []
         try:
             if task == "release":
                 result = run_release(payload)
@@ -10672,6 +10735,8 @@ class Handler(BaseHTTPRequestHandler):
                 project_memory_ingest(_project_slug(payload), payload.get("_piid"))
             except Exception:
                 pass
+            if payload["_note_edits"] and isinstance(result, dict):
+                result = dict(result, _logbook=payload["_note_edits"])
             self._send(200, result)
         except subprocess.TimeoutExpired:
             self._send(504, {"error": "task timeout"})

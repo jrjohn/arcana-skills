@@ -58,6 +58,9 @@ jobs:
       - name: employees_selftest.py
         run: python3 employees_selftest.py
 
+      - name: process_books_selftest.py
+        run: python3 process_books_selftest.py
+
       # 佈局契約需要 arcana-ai-bpm 的 workspace-git.sh 才跑得起來 ——
       # 它在那邊的 pipeline 裡跑(兩份實作都在)。這裡只確認它**會誠實地說自己沒跑**,
       # 而不是靜靜地通過:少一份實作等於契約只驗了一半。
