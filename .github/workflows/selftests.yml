@@ -124,3 +124,6 @@ jobs:
       # 不退回主堆疊;宣告只讀 base(PR 刪不掉)。內建「沒宣告走舊路」的對照組。
       - name: disposable_stack_selftest.py
         run: python3 disposable_stack_selftest.py
+      # SA / SD / Test 交件前驗證並比對文件(2026-12-24):編號追不起來就退回重寫,PR 裡的文件和交的不同就擋。
+      - name: doc_trace_selftest.py
+        run: python3 doc_trace_selftest.py

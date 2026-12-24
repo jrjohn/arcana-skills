@@ -5123,6 +5123,203 @@ def _owner_rework_brief(node, payload):
             % ({"sa": "srs", "sd": "sdd", "uiux": "uiuxSpec"}[node], why or "(退回的人沒有寫原因;對照測試報告自己找。)"))
 
 
+# ── 文件交件前的驗證與比對(2026-12-24,John:SRS、SDD、測試三關產出文件時都要驗證並比對)────────
+#
+# 規則只有一份:產品 repo 的 `scripts/spec-trace.py`(CI 用的也是它)。這裡只負責「什麼時候問、問完怎麼辦」:
+#   SA / SD  交件前驗編號、接受標準、中文,並和前一版比對;沒過就把問題清單退給同一位重寫,最多兩次。
+#   implement 寫進 PR 時產生 TEST-CASES.md(每一條接受標準一個 TC 編號)。
+#   Test     比對 PR 裡的文件和 SA / SD 交的是不是同一份,並逐條寫出每個 TC 的結果。
+_DOC_REPAIRS = 2
+
+
+def _trace_tool(payload, question):
+    """問 spec-trace.py 一個問題 → (答案, 沒問成的原因)。
+
+    腳本取 base 分支上的那一份、關在牆內跑:checkout 裡的檔 AI 改得到,不能拿被考的人改過的考卷。
+    產品沒有這支腳本 → 原因是空字串(不適用,不是失敗)。"""
+    wd = _ensure_checkout(payload)
+    if not wd:
+        return None, "沒有 checkout"
+    base = str(_pv(payload, "base", "main") or "main").strip()
+    g = subprocess.run(["git", "-C", wd, "show", "origin/%s:scripts/spec-trace.py" % base],
+                       capture_output=True, text=True, timeout=60)
+    if g.returncode != 0:
+        return None, ""
+    d = tempfile.mkdtemp(prefix="doctrace-")
+    try:
+        os.chmod(d, 0o755)
+        for name, text in (("spec-trace.py", g.stdout), ("q.json", json.dumps(question, ensure_ascii=False))):
+            with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                f.write(text)
+            os.chmod(os.path.join(d, name), 0o644)
+        r = _wall_run(["python3", os.path.join(d, "spec-trace.py"), "--json", os.path.join(d, "q.json")], timeout=60)
+        if r.returncode != 0:
+            return None, "spec-trace.py 跑不起來:%s" % _redact_secrets((r.stderr or r.stdout or "")[-300:])
+        return json.loads(r.stdout), None
+    except Exception as e:                                       # noqa: BLE001
+        return None, "spec-trace.py 跑不起來:%s" % _redact_secrets(str(e))[:200]
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _doc_at(payload, name, refs):
+    """GitHub 上某個分支的規格檔;依序找,都沒有就是空字串。"""
+    repo, slug = str(_pv(payload, "repo") or "").strip(), str(_pv(payload, "slug") or "").strip()
+    if not repo or not _SPEC_SLUG_RE.fullmatch(slug):
+        return ""
+    for ref in refs:
+        if ref:
+            r = subprocess.run(["gh", "api", "-H", "Accept: application/vnd.github.raw",
+                                "repos/%s/contents/docs/specs/%s/%s?ref=%s" % (repo, slug, name, ref)],
+                               capture_output=True, text=True, timeout=60)
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout
+    return ""
+
+
+def _spec_text(kind, payload, value):
+    """節點交的 JSON → 會寫進 PR 的那份 Markdown。檢查的對象要是人看到的東西,不是中間格式。"""
+    if isinstance(value, dict):
+        value = {k: v for k, v in value.items() if not k.startswith("_") and k != "docCheck"}
+    if value in (None, "", {}, []):
+        return ""
+    return _spec_markdown(kind, str(_pv(payload, "slug") or "spec"), value)
+
+
+def _doc_problems(node, payload, out):
+    """這一份 SRS / SDD 的問題清單 → (清單, 沒問成的原因)。"""
+    kind, name = {"sa": ("srs", "SRS.md"), "sd": ("sdd", "SDD.md")}[node]
+    mine = _spec_text(kind, payload, out)
+    last = _pv(payload, kind, None)                       # 被退回重做時,這裡是自己上一次交的
+    prev = _spec_text(kind, payload, last) or _doc_at(
+        payload, name, (_pr_url_and_branch(payload)[1], "feat/" + str(_pv(payload, "slug") or ""), _pv(payload, "base", "main")))
+    q = {"want": "review", "srs": mine, "prev": prev}
+    if node == "sd":
+        q.update(srs=_spec_text("srs", payload, _pv(payload, "srs", None)), sdd=mine)
+    return _trace_tool(payload, q)
+
+
+def _with_doc_check(node, payload, prompt, schema, out):
+    """SA / SD 交件前驗證;沒過就退給同一位重寫。最後結果寫在 `docCheck`,留給後面的關卡與文件附錄。"""
+    if node not in ("sa", "sd") or not isinstance(out, dict):
+        return out
+    if "INPUT_INCOMPLETE" in json.dumps(out, ensure_ascii=False):
+        return out                      # 他說輸入不完整、停下來了;這時逼他補編號只會補出假的
+    tries = 0
+    while True:
+        problems, why = _doc_problems(node, payload, out)
+        if not problems or tries >= _DOC_REPAIRS:
+            break
+        tries += 1
+        print("[agent-task-node] doc-check %s: %d 個問題,退回重寫(第 %d 次)" % (node, len(problems), tries), flush=True)
+        mine = {k: v for k, v in out.items() if not k.startswith("_")}
+        again = _invoke_claude(
+            prompt + "\n\n## 你剛交的文件沒有通過驗證\n只修下面列的問題,其他內容與編號維持原樣,重新輸出**完整**的一份。\n"
+            + "\n".join("- " + p for p in problems[:60])
+            + "\n\n你剛交的:\n```json\n" + json.dumps(mine, ensure_ascii=False) + "\n```\n", schema, payload, 1800)
+        if not isinstance(again, dict):
+            break
+        out = again
+    out["docCheck"] = {"verdict": "pass" if problems == [] else "fail" if problems else "notRun" if why else "notApplicable",
+                       "rewrites": tries, "problems": (problems or [])[:60], "reason": why or ""}
+    print("[agent-task-node] doc-check %s: %s" % (node, json.dumps(out["docCheck"], ensure_ascii=False)[:400]), flush=True)
+    return out
+
+
+def _write_test_cases(workdir, slug):
+    """implement 把 SRS / SDD 寫進工作目錄之後:產生 TEST-CASES.md、補上追蹤矩陣。回傳寫出的檔。"""
+    if not os.path.isfile(os.path.join(workdir, "scripts", "spec-trace.py")) \
+            or not os.path.isfile(os.path.join(workdir, "docs", "specs", slug, "SRS.md")):
+        return []
+    r = _wall_run(["python3", os.path.join(workdir, "scripts", "spec-trace.py"), "--write", slug], cwd=workdir, timeout=120)
+    print("[agent-task-node] test-cases %s: %s" % (slug, _redact_secrets((r.stdout or r.stderr or "")[-300:]).strip()), flush=True)
+    rel = os.path.join("docs", "specs", slug, "TEST-CASES.md")
+    return [rel] if os.path.isfile(os.path.join(workdir, rel)) else []
+
+
+def _tc_brief(payload, how):
+    """這張單的測試案例清單,放進提示。沒有就是空字串。"""
+    srs = _spec_text("srs", payload, _pv(payload, "srs", None) or _obj(_pv(payload, "design", None)).get("srs"))
+    sdd = _spec_text("sdd", payload, _pv(payload, "sdd", None) or _obj(_pv(payload, "design", None)).get("sdd"))
+    rows = _trace_tool(payload, {"want": "cases", "srs": srs, "sdd": sdd})[0] if srs else None
+    if not rows:
+        return ""
+    return "\n## 測試案例編號(需求 → 設計 → 測試要追得到)\n%s\n%s\n" % (
+        how, "\n".join("- %s(%s):%s" % (c["id"], c["how"], c["text"][:160]) for c in rows)[:14_000])
+
+
+def _tc_results(rows, rep, tests_md, gen):
+    """每個測試案例一列結果。沒有證據就寫「沒有自動測試」,不寫通過。"""
+    case_ids = set(re.findall(r"""\bid:\s*['"`](TC-[A-Z0-9-]*\d+)""", gen or ""))
+    named = lambda key: {m.group(0) for x in rep.get(key) or []                     # noqa: E731
+                         for m in [re.match(r"TC-[A-Z0-9-]*\d+", str(x.get("id") if isinstance(x, dict) else x))] if m}
+    bad, skipped = named("failures"), named("testcaseNotRun") | named("testcaseNotApplicable")
+    ci = str(_obj(rep.get("prCi")).get("verdict") or "")
+    files = {i: f for i, f in re.findall(r"^### (TC-[A-Z0-9-]*\d+).*?^\| \*\*自動測試\*\* \| (.*?) \|$", tests_md, re.S | re.M) if f.startswith("`")}
+    out = []
+    for c in rows:
+        i = c["id"]
+        if i in bad:
+            got = ("不通過", "測試關的畫面測試")
+        elif i in skipped:
+            got = ("沒跑", "測試關的畫面測試")
+        elif i in case_ids:
+            got = ("通過", "測試關的畫面測試")
+        elif i in files:
+            got = ({"green": "通過", "red": "CI 紅,要看哪一支"}.get(ci, "CI 還沒有結果"), files[i])
+        else:
+            got = ("沒有自動測試", "驗證方法:%s" % c["how"])
+        out.append({"id": i, "req": c["req"], "sdd": "、".join(c["sdd"]), "result": got[0], "evidence": got[1]})
+    return out
+
+
+def _fold_doc_trace(rep, payload, gen):
+    """測試關:比對文件,並把每個測試案例的結果寫進報告。斷掉就擋。"""
+    srs, sdd = (_spec_text(k, payload, _pv(payload, k, None)) for k in ("srs", "sdd"))
+    if not srs:
+        return rep
+    branch = _pr_url_and_branch(payload)[1]
+    pr = {n: _doc_at(payload, n + ".md", (branch,)) for n in ("SRS", "SDD", "TEST-CASES")}
+    problems, why = _trace_tool(payload, {"want": "review", "srs": srs, "sdd": sdd, "tests": pr["TEST-CASES"] or None})
+    if problems is None and not why:
+        return rep                                                # 這個產品沒有追溯腳本
+    rows = _trace_tool(payload, {"want": "cases", "srs": srs, "sdd": sdd})[0] or []
+    problems = list(problems or [])
+    if why:
+        problems.append("文件沒有驗證成:%s" % why)
+    elif not pr["TEST-CASES"]:
+        problems.append("PR 裡沒有 TEST-CASES.md")
+    elif rows != _trace_tool(payload, {"want": "cases", "srs": pr["SRS"], "sdd": pr["SDD"]})[0]:
+        problems.append("PR 裡的 SRS / SDD 和 SA / SD 交的不是同一份")
+    done = _tc_results(rows, rep, pr["TEST-CASES"], gen)
+    count = {}
+    for r in done:
+        count[r["result"]] = count.get(r["result"], 0) + 1
+    rep["docTrace"] = {"verdict": "fail" if problems else "pass", "problems": problems[:60], "count": count, "cases": done}
+    if problems:
+        rep["allPass"] = False
+        rep.setdefault("blockingReasons", []).append({
+            "gate": "docTrace", "field": "docTrace.verdict", "value": "fail",
+            "note": "需求、設計、測試案例的編號追不起來,或文件彼此對不上(需求的問題歸 SA,設計的歸 SD,TEST-CASES.md 缺或舊歸 implement):"
+                    + ";".join(problems[:12])})
+    return rep
+
+
+def _tc_report_section(rep):
+    """測試報告裡的逐條結果。"""
+    t = _obj(rep.get("docTrace"))
+    if not t:
+        return []
+    out = ["", "## 4. 需求、設計、測試案例逐條對照", "",
+           "文件驗證:%s。%s" % ({"pass": "通過", "fail": "沒有通過"}.get(t.get("verdict"), "沒有記"),
+                            "、".join("%s %d 條" % kv for kv in (t.get("count") or {}).items())), ""]
+    out += ["- %s" % _md_cell(p) for p in t.get("problems") or []] + ([""] if t.get("problems") else [])
+    out += ["| 測試案例 | 需求 | 設計 | 結果 | 依據 |", "|---|---|---|---|---|"]
+    out += ["| %s | %s | %s | %s | %s |" % tuple(_md_cell(c.get(k) or "—") for k in ("id", "req", "sdd", "result", "evidence"))
+            for c in t.get("cases") or []]
+    return out
+
+
 def run_claude_generic(payload):
     if not (payload.get("prompt") or "").strip():
         raise RuntimeError("generic executor requires a non-empty `prompt`")
@@ -5144,7 +5341,7 @@ def run_claude_generic(payload):
     slug = str(_pv(payload, "slug") or "")
     proto_wd = _ensure_checkout(payload) if node == "uiux" and _SPEC_SLUG_RE.fullmatch(slug) else None
     if not proto_wd:
-        return _invoke_claude(prompt, schema, payload, 1800)
+        return _with_doc_check(node, payload, prompt, schema, _invoke_claude(prompt, schema, payload, 1800))
     # 要寫檔,所以這個節點也要寫檔權限(同 implement:牆內、拋棄式的 checkout)。
     shutil.rmtree(os.path.join(proto_wd, "docs", "specs", slug, "prototype"), ignore_errors=True)
     result = _invoke_claude(prompt + _prototype_brief(slug), schema,
@@ -5611,6 +5808,7 @@ SPEC_SECTIONS = {
 # 這件事從文件裡消失,而那正是審查者該看到的。
 SPEC_APPENDIX = {
     "_confidence": "附錄：節點自評（非規格內容）",
+    "docCheck": "附錄：交件前的文件驗證（非規格內容）",
 }
 
 SPEC_TITLE = {"srs": "SRS 軟體需求規格書", "sdd": "SDD 軟體設計規格書",
@@ -6054,6 +6252,7 @@ def _test_report_markdown(slug, report, payload):
         out.append("| %s | %s | %s | %s |" % (
             name, {True: "有", False: "沒跑"}.get(did, "報告沒有記"),
             r.get(fail, "—") if fail and did else "—", r.get(total, "—") if total and did else "—"))
+    out += _tc_report_section(r)
     for title, key in (("失敗明細", "failures"), ("AI 看畫面的發現", "aiFindings"),
                        ("版面檢查的發現", "uiuxFindings")):
         items = r.get(key) or []
@@ -6530,6 +6729,8 @@ def implement_flow(payload):
                if isinstance(design, dict) and design.get("fixPlan") else "")
             # The exam paper, handed over before the work rather than after it.
             + _acceptance_brief(payload, workdir)
+            + _tc_brief(payload, "下面每一條是一個測試案例。你寫的測試,**名稱或註解要寫上它驗的那個編號**(例:`TC-ABC-001-2`),"
+                                 "`docs/specs/<slug>/TEST-CASES.md` 會自動連過去;驗證方法是「測試」的每一條都要有一個。TEST-CASES.md 是產生的,不要自己寫。")
             # Rework rounds arrive with the same SRS they already built from; this is the
             # one place they can find out what happened last time.
             + _memory_brief(payload))
@@ -6673,6 +6874,7 @@ def implement_flow(payload):
         print("[agent-task-node] selftest-gate: %s" % selftest_status)
 
         spec_files = write_specs(workdir, slug, payload) + write_review_artifacts(workdir, slug, payload)
+        spec_files += _write_test_cases(workdir, slug)
         if spec_files:
             # 同一個名字,同一個錯。這行比上面那行更早存在,只是排在後面 ——
             # 前面先炸,它就永遠沒機會執行,於是這顆地雷躺著沒被踩到。
@@ -7291,6 +7493,7 @@ def _gen_testcases(payload):
                          "properties": {"testcasesMjs": {"type": "string"}},
                          "required": ["testcasesMjs"]})
     prompt += _api_grounding_block(payload)
+    prompt += _tc_brief(payload, "每個 testcase 的 `id` 用它驗的那個編號(取代上面範例的 FEAT-01);一個編號最多一個 testcase。")
     prompt, schema = _with_books(prompt, schema, payload)
     try:
         # 600s: generating a full Playwright module from a large diff regularly exceeds
@@ -9394,6 +9597,7 @@ def test_flow(payload):
                 rep["mainGate"] = True   # 呼叫者就是 base 的 CI:不等它自己、不貼 arcana/sdlc-test(見 _main_gate)
             else:
                 _fold_ci(rep, _pr_ci(repo, branch, base))
+                _fold_doc_trace(rep, payload, gen)
                 _post_commit_status(repo, branch, rep)
             return rep
         tail = _redact_secrets(((r.stderr or "") + (r.stdout or ""))[-400:])
