@@ -5193,7 +5193,7 @@ def _doc_problems(node, payload, out):
     last = _pv(payload, kind, None)                       # 被退回重做時,這裡是自己上一次交的
     prev = _spec_text(kind, payload, last) or _doc_at(
         payload, name, (_pr_url_and_branch(payload)[1], "feat/" + str(_pv(payload, "slug") or ""), _pv(payload, "base", "main")))
-    q = {"want": "review", "srs": mine, "prev": prev}
+    q = {"want": "problems", "srs": mine, "prev": prev}
     if node == "sd":
         q.update(srs=_spec_text("srs", payload, _pv(payload, "srs", None)), sdd=mine)
     return _trace_tool(payload, q)
@@ -5280,7 +5280,7 @@ def _fold_doc_trace(rep, payload, gen):
         return rep
     branch = _pr_url_and_branch(payload)[1]
     pr = {n: _doc_at(payload, n + ".md", (branch,)) for n in ("SRS", "SDD", "TEST-CASES")}
-    problems, why = _trace_tool(payload, {"want": "review", "srs": srs, "sdd": sdd, "tests": pr["TEST-CASES"] or None})
+    problems, why = _trace_tool(payload, {"want": "problems", "srs": srs, "sdd": sdd, "tests": pr["TEST-CASES"] or None})
     if problems is None and not why:
         return rep                                                # 這個產品沒有追溯腳本
     rows = _trace_tool(payload, {"want": "cases", "srs": srs, "sdd": sdd})[0] or []
