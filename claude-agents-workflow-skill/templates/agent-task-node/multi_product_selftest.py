@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""別的產品(不是 AI-BPM)走這條流程時的規矩(2026-12-26,接 arcana-im)。跑法:python3 multi_product_selftest.py
+
+  A 設定:別的產品不套用 AI-BPM 的預設;平台自己的一個字都不變
+  B 寫程式:名冊登記而且 active 才放行;名冊問不到就拒絕
+  C 開工檢查:沒宣告怎麼測、沒宣告該有哪些檢查 → 擋
+  D 測試:沒宣告 → 不測,絕不碰主堆疊;宣告了 → 只用隔離的 docker、考卷用主線版、不帶金鑰
+  E 判定:零個測試、沒有覆蓋率、低於門檻、PR 自己降門檻、架構沒過 → 都不能綠
+  F 合併:檢查少一條不合
+所有外部指令都是假的;沒列到的指令一律當場失敗,不放行。SERVER_PY 可指向改之前的 server.py(應該紅)。
+"""
+import importlib.util, json, os, sys, tempfile, types
+D = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, D); os.environ.setdefault("STUB", "")
+spec = importlib.util.spec_from_file_location("atn", os.environ.get("SERVER_PY", os.path.join(D, "server.py")))
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+ok = fail = 0
+def check(label, cond):
+    global ok, fail
+    try: good = bool(cond() if callable(cond) else cond)
+    except Exception as e: good, label = False, "%s(例外 %r)" % (label, e)
+    ok, fail = ok + good, fail + (not good)
+    print("  ✓" if good else "  ✗", label)
+
+IM, HOME = "jrjohn/arcana-im", "jrjohn/arcana-ai-bpm"
+BASE = {"$repo": IM, "app": {"appDir": "server"}, "ci": {"expected": ["ci/im"]}, "qualityBar": {"coverage": 80, "archQube": 95},
+        "archQube": {"targets": [{"dir": "server", "framework": "rust"}]},
+        "test": {"service": {"compose": "server/test.yml", "service": "test", "protected": ["server/Dockerfile.test"]}}}
+REG = {"asked": True, "project": {"projectId": "arcana-im", "status": "active", "qualityFloor": {"coverage": 80, "archQube": 95}}}
+R = lambda rc=0, out="", err="": types.SimpleNamespace(returncode=rc, stdout=out, stderr=err)
+
+print("A 設定")
+real_run = m.subprocess.run
+m.subprocess.run = lambda *a, **k: R(1)
+im, home = m._load_profile({"repo": IM}), m._load_profile({"repo": HOME})
+check("別的產品沒有 dashboard 預設", "dashboard" not in json.dumps(im))
+check("平台自己的預設不變", home["app"]["appDir"] == "dashboard" and home["nav"]["navPath"].startswith("dashboard/"))
+check("沒帶 repo 的舊呼叫不變", m._load_profile({})["app"]["appDir"] == "dashboard")
+
+print("B 寫程式的權限")
+def refusal(reg, repo=IM):
+    m._registry_project = lambda r, b: reg
+    return m._implement_refusal(repo, "main")
+check("active → 放行", lambda: refusal(REG) == "")
+check("onboarding → 拒絕", lambda: "onboarding" in refusal({"asked": True, "project": {"status": "onboarding"}}))
+check("沒登記 → 拒絕", lambda: "not registered" in refusal({"asked": True, "project": None}))
+check("名冊問不到 → 拒絕", lambda: "unreachable" in refusal({"asked": True, "error": "x"}))
+check("沒有名冊 → 只認寫死的清單", lambda: refusal({"asked": False}) and refusal({"asked": False}, HOME) == "")
+m._registry_project = lambda r, b: REG
+
+print("C 開工檢查")
+def pre(**over):
+    prof = {**json.loads(json.dumps(BASE)), "_ref": "main", **over}
+    m.subprocess.run = lambda *a, **k: R(0, "{}")
+    return m.preflight({"repo": IM, "base": "main", "_profile": prof})
+check("宣告齊全 → 放行", lambda: pre()["ok"] is True)
+check("沒宣告怎麼測 → 擋", lambda: pre(test={})["ok"] is False and "怎麼測" in pre(test={})["reason"])
+check("沒宣告 ci.expected → 擋", lambda: pre(ci={})["ok"] is False)
+check("測試定義檔要存在(列入路徑檢查)", lambda: any("3 declared" in c for c in pre()["checks"]))
+
+print("D/E 測試")
+m._base_profile = lambda repo, base: json.loads(json.dumps(BASE))
+m._pr_url_and_branch = lambda p, recover=False: ("https://github.com/%s/pull/1" % IM, "feat/x")
+m._ensure_checkout = lambda p: (_ for _ in ()).throw(AssertionError("不該用共用的 checkout"))
+m._fold_doc_trace = lambda rep, p, g: rep
+m._post_commit_status = lambda *a: None
+m._pr_ci = lambda *a: {"verdict": "green"}
+def boom(*a, **k): raise AssertionError("碰到了 AI-BPM 的測試路線")
+for n in ("_start_pr_backend", "_start_disposable_stack", "_scenario_autofill"): setattr(m, n, boom)
+SOCK = tempfile.NamedTemporaryFile(); m.WALL_DIND_SOCK = SOCK.name
+GREEN = "test a::tc_abc_001_2_works ... ok\ntest result: ok. 7 passed; 0 failed; 0 ignored\ntest result: ok. 5 passed; 0 failed;\n"
+calls = []
+def world(out=GREEN, rc=0, build=0, lcov="LF:100\nLH:90\n", aq=None, sock=True, pr_profile=None):
+    calls.clear()
+    m.WALL_DIND_SOCK = SOCK.name if sock else "/nonexistent.sock"
+    m._arch_qube = lambda p, wd=None: aq or {"applicable": bool(p["_profile"]["archQube"]["targets"]), "ran": True, "fail": 0, "notRun": 0}
+    def fake(cmd, **k):
+        calls.append((list(cmd), k)); c = " ".join(cmd)
+        if cmd[0] == "git":
+            return R(0, "server/Dockerfile.test\n" if " diff " in c else "")
+        if cmd[0] == "docker":
+            if " build " in c: return R(build, "error[E0425]" if build else "")
+            if " run " in c: return R(rc, out)
+            if cmd[1] == "cp":
+                if lcov is None: return R(1)
+                open(cmd[-1], "w").write(lcov); return R(0)
+            if cmd[1] in ("info", "rm") or " down " in c: return R(0)
+        raise AssertionError("沒預期的指令:" + c)
+    m.subprocess.run = fake
+    p = {"repo": IM, "base": "main", "_piid": "ABC-1"}
+    if pr_profile: p["_profile"] = pr_profile
+    rep = m.test_flow(p)
+    return json.loads(rep["testReport"]) if "testReport" in rep else rep
+g = lambda rep: {b["gate"] for b in rep.get("blockingReasons", [])}
+r = world()
+check("全部過 → 綠,兩段測試數加總 12", r["allPass"] is True and r["passed"] == 12 and r["coverage"] == 90.0)
+dk = [(c, k) for c, k in calls if c[0] == "docker"]
+check("每個 docker 指令都指向隔離的那間", dk and all((k.get("env") or {}).get("DOCKER_HOST") == "unix://" + SOCK.name for _, k in dk))
+os.environ["GH_TOKEN"] = "zz-secret"; world()
+check("測試的環境沒有金鑰", all("GH_TOKEN" not in (k.get("env") or {}) for c, k in calls if c[0] == "docker"))
+co = [i for i, (c, _) in enumerate(calls) if "checkout" in c]; bd = [i for i, (c, _) in enumerate(calls) if "build" in c]
+check("先換回主線的考卷才編譯", co and bd and co[0] < bd[0] and "server/test.yml" in calls[co[0]][0])
+check("有說 PR 改過考卷", r["protectedRestored"] == ["server/Dockerfile.test"])
+check("沒有隔離 docker → 不測,一個 docker 指令都不下", lambda: world(sock=False)["disposition"] == "escalate" and not [c for c, _ in calls if c[0] == "docker"])
+check("零個測試 → 不綠", lambda: "tests" in g(world(out="test result: ok. 0 passed; 0 failed;")))
+check("編譯失敗 → 不綠,不升級(implement 修得動)", lambda: world(build=1)["allPass"] is False and "disposition" not in world(build=1))
+bad = world(out="test a::tc_abc_001_2_works ... FAILED\ntest result: FAILED. 6 passed; 1 failed;", rc=101)
+check("測試失敗 → 點名測試案例編號", bad["allPass"] is False and bad["failures"][0]["id"] == "TC-ABC-001-2")
+check("測試被強制停掉 → 說是記憶體,不說程式錯", lambda: "記憶體" in world(out="warning: unused", rc=137)["reason"] and "記憶體" not in world(out="x", rc=101)["reason"])
+check("沒有覆蓋率 → 不綠", lambda: "coverage" in g(world(lcov=None)))
+check("覆蓋率 79 → 不綠", lambda: "coverage" in g(world(lcov="LF:100\nLH:79\n")))
+low = {**json.loads(json.dumps(BASE)), "qualityBar": {"coverage": 10}, "archQube": {"targets": []}}
+check("PR 自己降門檻、拿掉架構檢查 → 沒有用", lambda: g(world(lcov="LF:100\nLH:79\n", pr_profile=low)) == {"coverage"})
+check("架構沒過 → 不綠", lambda: "archQube" in g(world(aq={"applicable": True, "ran": True, "fail": 1})))
+m._base_profile = lambda repo, base: {}
+und = world()
+check("沒宣告怎麼測 → 不測、不碰主堆疊", und["disposition"] == "escalate" and not calls)
+m._base_profile = lambda repo, base: json.loads(json.dumps(BASE))
+
+print("F 合併")
+check("該有的檢查來自主線宣告", lambda: m._expected_checks(IM) == ("ci/im",))
+check("平台自己的不變", lambda: m._expected_checks(HOME) == ("ci/rust", "ci/angular"))
+check("提示詞點名別的產品的檢查", lambda: "ci/im" in m.prompt_merge({"prUrl": "https://github.com/%s/pull/1" % IM}))
+check("平台自己的提示詞不變", lambda: m._expected_hint("https://github.com/%s/pull/1" % HOME) == "")
+sha = "a" * 40
+def gh(checks):
+    def f(a):
+        u = a[1]
+        if "/pulls/" in u: return {"state": "open", "draft": False, "mergeable": True, "mergeable_state": "clean", "head": {"sha": sha}, "base": {"ref": "main"}}
+        raise AssertionError("不該走到這裡:%s" % a)
+    m._head_checks = lambda g_, r_, s_: checks
+    return f
+res = m.server_merge("https://github.com/%s/pull/1" % IM, {"ready": True, "sha": sha}, gh=gh([{"context": "別的", "state": "success"}]))
+check("別的檢查綠、ci/im 沒回報 → 不合", res["merged"] is False and "ci/im" in res["reason"])
+m.subprocess.run = real_run
+print("\n  通過 %d,失敗 %d" % (ok, fail)); sys.exit(1 if fail else 0)

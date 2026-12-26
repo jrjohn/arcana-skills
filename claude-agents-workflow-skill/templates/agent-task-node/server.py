@@ -504,7 +504,7 @@ def prompt_merge(p):
         "(`mvn package (BPMN codegen)` only fires when `kogito-bpmn/**` changed — absent there is "
         "correct, and that difference is exactly why you must reason about each context rather "
         "than count rows). Missing an expected context -> treat as PENDING and say which is "
-        "missing; never as green.\n\n"
+        "missing; never as green.\n" + _expected_hint(p.get("prUrl")) + "\n"
         "PENDING IS NOT A REFUSAL — FIRST ASK WHETHER A BUILD IS ACTUALLY RUNNING.\n"
         "A pending check means the answer is not known yet, not that the answer is no. This "
         "distinction cost a full 20-minute build cycle on 2026-08-03: build #2 went green and "
@@ -663,7 +663,7 @@ def prompt_audit(p):
         f"CHECK 2 — CI checks (commands below): every expected per-pipeline status context must be BOTH "
         "PRESENT AND green. For arcana-ai-bpm that means `ci/rust` AND `ci/angular`. Do NOT rely on "
         "the shared `continuous-integration/jenkins/pr-merge` (whichever pipeline finishes last "
-        "overwrites it).\n"
+        "overwrites it).\n" + _expected_hint(pr) +
         "  · ABSENT IS NOT GREEN. The two lists show what REPORTED — a pipeline that never woke "
         "up contributes no row, so 'every row is green' is trivially true of a PR nothing built, "
         "and GitHub's mergeStateStatus says CLEAN because it too only weighs what reported. "
@@ -713,6 +713,53 @@ _PROFILE_DEFAULTS = {
     "archQube": {"targets": [{"dir": "dashboard", "framework": "angular"},
                              {"dir": "arcana-cloud-rust", "framework": "rust"}]},
 }
+
+
+# ── 平台自己的產品,與其他產品 ───────────────────────────────────────────────
+# 上面那份預設描述的是 AI-BPM 自己的樹。別的產品套用它,閘會去讀不存在的目錄、測試會打 AI-BPM 的
+# 主堆疊(2026-12-26 接 arcana-im 時查到)。所以別的產品從**空的**開始,自己宣告什麼就是什麼。
+HOME_REPO = "jrjohn/arcana-ai-bpm"
+_PROFILE_NEUTRAL = {"app": {}, "run": {}, "auth": {}, "nav": {}, "flow": {}, "personas": [],
+                    "qualityBar": {"coverage": 80, "archQube": 90}, "archQube": {"targets": []}}
+
+
+def _is_home(repo):
+    """沒帶 repo 的舊呼叫照舊當成平台自己。"""
+    return (str(repo or "").strip().lower() or HOME_REPO) == HOME_REPO
+
+
+def _service_decl(profile):
+    """`test.service`:沒有網頁畫面的產品怎麼測。沒宣告回 None。
+
+    {"compose": 檔, "service": 名稱, "lcov": 容器內路徑, "protected": [PR 不准改的測試定義]}"""
+    d = ((profile or {}).get("test") or {}).get("service")
+    if not isinstance(d, dict) or not (str(d.get("compose") or "").strip() and str(d.get("service") or "").strip()):
+        return None
+    compose = str(d["compose"]).strip()
+    return {"compose": compose, "service": str(d["service"]).strip(),
+            "lcov": str(d.get("lcov") or "/app/coverage/lcov.info").strip(),
+            "protected": sorted({compose, *[str(x).strip() for x in d.get("protected") or [] if str(x).strip()]})}
+
+
+def _expected_checks(repo, base="main"):
+    """這個 repo 的 PR 一定要回報的檢查名稱。平台自己的寫在 _MERGE_EXPECTED,別的產品寫在 base 上的
+    `.arcana/project.json` 的 `ci.expected`(讀 base:PR 不能把自己的檢查刪掉)。"""
+    if repo in _MERGE_EXPECTED:
+        return tuple(_MERGE_EXPECTED[repo])
+    if _is_home(repo):
+        return ()
+    want = ((_base_profile(repo, base) or {}).get("ci") or {}).get("expected") or []
+    return tuple(str(x) for x in want if str(x).strip()) if isinstance(want, list) else ()
+
+
+def _expected_hint(pr_url):
+    """合併 / 複核提示詞裡,點名這個 repo 該有哪些檢查。平台自己的那句原本就寫在提示詞裡。"""
+    m = _PR_URL_RE.search(pr_url or "")
+    r = re.search(r"github\.com/([^/]+/[^/]+)/pull/", m.group(0)) if m else None
+    if not r or _is_home(r.group(1)):
+        return ""
+    want = _expected_checks(r.group(1))
+    return ("For %s the expected contexts are: %s.\n" % (r.group(1), ", ".join("`%s`" % w for w in want))) if want else ""
 
 
 def _deep_merge(base, over):
@@ -1787,6 +1834,13 @@ def preflight(payload):
     if declared:
         checks.append("identity: ok")
 
+    service = None if _is_home(repo) else _service_decl(prof)
+    if not _is_home(repo) and declared and not (service or _disposable_decl(prof)):
+        return fail("%s 沒有宣告怎麼測(.arcana/project.json 的 test.service 或 test.disposableStack)。"
+                    "沒宣告的產品以前會退回去測 AI-BPM 的主堆疊,所以在這裡就擋下來" % repo)
+    if service and not ((prof.get("ci") or {}).get("expected")):
+        return fail("%s 沒有宣告 ci.expected(PR 一定要回報的檢查名稱)—— 少一條檢查會長得像全綠" % repo)
+
     # Every declared path must exist at this ref. This is the one that removes the wrong-tree
     # false green: the gate later reads these same paths.
     paths = [p for p in [
@@ -1795,6 +1849,7 @@ def preflight(payload):
         prof.get("nav", {}).get("routesPath"),
         prof.get("flow", {}).get("flowDir"),
         prof.get("flow", {}).get("scenarioDir"),
+        *(service["protected"] if service else []),
     ] if p]
     # 「問不到」與「答案是沒有」是兩件事。
     #
@@ -1859,7 +1914,7 @@ def preflight(payload):
     # 是假紅。用 base 比,抓的是「main 上修好了但沒人重建」,那才是這裡要防的。
     #
     # (映像沒過期、但裡面某幾支腳本內容與 PR 不同,是更細一層的問題,不在這裡解。)
-    for img, src, how in (
+    for img, src, how in () if service else (
         ("aaf-test-runner:local", "dashboard/e2e",
          "docker build -f dashboard/e2e/test-runner.Dockerfile -t aaf-test-runner:local dashboard/e2e"),
     ):
@@ -1936,8 +1991,8 @@ def _load_profile(payload):
     if "_profile" in payload:
         return payload["_profile"]
     import copy
-    prof = copy.deepcopy(_PROFILE_DEFAULTS)
     repo = str(_pv(payload, "repo")).strip()
+    prof = copy.deepcopy(_PROFILE_DEFAULTS if _is_home(repo) else _PROFILE_NEUTRAL)
     base = str(_pv(payload, "base", "main")).strip()
     if repo:
         _, pr_branch = _pr_url_and_branch(payload)
@@ -5764,6 +5819,25 @@ IMPLEMENT_REPO_ALLOWLIST = set(
 _SLUG_RE = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
 
 
+def _implement_refusal(repo, base):
+    """能不能在這個 repo 寫程式。能 → "";不能 → 原因。
+
+    專案名冊是權威(登記而且 active),寫死的清單只在沒有名冊時用。名冊問不到就拒絕,
+    不退回清單 —— 與 preflight 同一條規矩。平台自己一律還要在清單裡(舊行為不變)。"""
+    if repo in IMPLEMENT_REPO_ALLOWLIST:
+        return ""
+    no = "repo %r not in implement allowlist %s" % (repo, sorted(IMPLEMENT_REPO_ALLOWLIST))
+    reg = _registry_project(repo, base)
+    if not reg.get("asked"):
+        return no
+    if reg.get("error"):
+        return "project registry unreachable (%s)" % reg["error"]
+    proj = reg.get("project") or {}
+    if proj.get("status") != "active":
+        return no + "; registry status for %s@%s: %s" % (repo, base, proj.get("status") or "not registered")
+    return ""
+
+
 def _ensure_claude_config():
     """`claude --dangerously-skip-permissions` errors if `~/.claude.json` is absent
     (normal mode auto-creates it on first run). On a freshly-(re)built container the
@@ -6617,9 +6691,9 @@ def implement_flow(payload):
     slug = (payload.get("slug") or "").strip()
     instruction = (payload.get("prompt") or "").strip()
 
-    if repo not in IMPLEMENT_REPO_ALLOWLIST:
-        return {"error": "repo %r not in implement allowlist %s"
-                % (repo, sorted(IMPLEMENT_REPO_ALLOWLIST))}
+    refused = _implement_refusal(repo, base)
+    if refused:
+        return {"error": refused}
     if not _SLUG_RE.match(slug):
         return {"error": "invalid slug %r: must match ^[a-z][a-z0-9-]{0,63}$" % slug}
     if not base:
@@ -6695,8 +6769,13 @@ def implement_flow(payload):
             # cut is indistinguishable from a spec that simply ended there.
             design_str = design_str[:120_000] + "\n\n[!! 本 SRS/SDD 在此被截斷 —— 後面還有內容。" \
                                                 "缺少的部分請視為未知,不要當成規格到此為止 !!]"
+        _svc = None if _is_home(repo) else _service_decl(_load_profile(payload))
         full_prompt = (
             instruction
+            + (("\n\n## 這個產品怎麼測(以這一段為準)\n這不是 AI-BPM,沒有 `dashboard/`,不要跑 npm。交付前跑:\n"
+                "`docker compose -p impl -f %s run --build --rm %s`\n要全過、覆蓋率要達標。這些檔由平台固定用主線版本,不要改:%s。\n"
+                "架構規則寫在 repo 的 AGENTS.md。\n")
+               % (_svc["compose"], _svc["service"], "、".join(_svc["protected"])) if _svc else "")
             + "\n\n## 目標\n在目前工作目錄（已 clone 的 repo）實作此功能，嚴格遵守 repo 既有架構慣例"
               "（你載入的 developer skill 已含 Clean Arch / MVVM / arch-qube 規範），並**寫對應單元測試**。\n"
               "## 交付前自我驗證（重要）\n交付前**必須**讓受影響的子專案在本地編譯通過：進到該子專案（例如 `dashboard/`）跑 "
@@ -6787,7 +6866,7 @@ def implement_flow(payload):
                 if b.returncode != 0:
                     return d, (b.stderr or b.stdout)[-4000:]
             return None
-        build_status = "OK"
+        build_status = "OK" if not _svc else "notRun: 這個產品的編譯與測試在 Test 關跑(test.service)"
         gate = _build_gate()
         _gate_tries = 0
         while gate is not None and _gate_tries < 2:
@@ -8714,6 +8793,8 @@ def coverage_flow(payload):
     _, branch = _pr_url_and_branch(payload)
     if not (repo and branch):
         return {"ran": False, "reason": "no repo/branch"}
+    if not _is_home(repo):
+        return {"ran": False, "reason": "這一關只會量 AI-BPM 的目錄;%s 的覆蓋率在 Test 關量" % repo}
     wd = _ensure_checkout(payload)
     if not wd:
         return {"ran": False, "reason": "no workspace checkout"}
@@ -8978,7 +9059,7 @@ def _aq_score(j):
     return None
 
 
-def _arch_qube(payload):
+def _arch_qube(payload, wd=None):
     """架構稽核,在 test 節點自己跑一次。
 
     為什麼要在這裡跑,而不是「反正 CI 會擋」:CI **確實**會擋(Jenkinsfile 的兩個
@@ -9010,7 +9091,7 @@ def _arch_qube(payload):
         out["reason"] = "no archQube.targets declared"
         return out
     try:
-        wd = _ensure_checkout(payload)
+        wd = wd or _ensure_checkout(payload)
     except Exception as e:
         out["reason"] = "checkout unavailable: %s" % e
         return out
@@ -9282,10 +9363,14 @@ def _pr_ci(repo, branch, base="main"):
             return ci
         base_sha = (_gh_json(["api", "repos/%s/commits/%s" % (repo, base)]) or {}).get("sha") or ""
         base_checks = _ci_checks_for(repo, base_sha) if base_sha else []
-        ci["applicable"] = bool(base_checks)
+        expected = () if _is_home(repo) else _expected_checks(repo, base)
+        ci["applicable"] = bool(base_checks or expected)
         started = time.time()
         while True:
             checks = _ci_checks_for(repo, ci["sha"])
+            # 點名該有的:沒回報的那一條算「還在等」,不是「沒這條」。
+            checks += [{"name": n, "state": "pending", "detail": "還沒回報", "url": ""}
+                       for n in expected if n not in {c.get("name") for c in checks}]
             settled = bool(checks) and not any(c["state"] == "pending" for c in checks)
             ci["waitedSecs"] = int(time.time() - started)
             if settled or ci["waitedSecs"] >= wait_s or not ci["applicable"]:
@@ -9360,6 +9445,149 @@ def _main_gate_skipped(what):
             "reason": "mainGate:%s 由呼叫者(main 建置)自己跑,這一輪不重跑" % what}
 
 
+def _parse_test_output(text):
+    """測試輸出 → (通過數, 失敗數, 失敗清單)。cargo 每個測試檔一行 `test result:`,全部加總。"""
+    text = re.sub(r"\x1b\[[0-9;]*m", "", text or "")
+    ok = bad = 0
+    for a, b in re.findall(r"test result: \w+\. (\d+) passed; (\d+) failed", text):
+        ok, bad = ok + int(a), bad + int(b)
+    fails = []
+    for name in re.findall(r"^test (\S+)(?: - should panic)? \.\.\. FAILED", text, re.M):
+        # Rust 的函式名不能有 `-`:TC-ABC-001-2 寫成 tc_abc_001_2,這裡換回來給文件追溯用。
+        m = re.search(r"\btc_((?:[a-z0-9]+_)*?\d+_\d+)(?=_|\b)", name.split("::")[-1])
+        fails.append({"id": "TC-" + m.group(1).upper().replace("_", "-") if m else name, "name": name})
+    return ok, bad, fails
+
+
+def _lcov_percent(path):
+    """lcov 報告的行覆蓋率;讀不到、或一行都沒量到 → None(不是 0,也不是通過)。"""
+    lf = lh = 0
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                if ln.startswith("LF:"):
+                    lf += int(ln[3:])
+                elif ln.startswith("LH:"):
+                    lh += int(ln[3:])
+    except (OSError, ValueError):
+        return None
+    return round(100.0 * lh / lf, 1) if lf else None
+
+
+def _service_bar(payload, repo, base):
+    """及格線與要檢查的目錄:只看 base 與專案名冊,不看 PR 自己那一份 —— 否則 PR 能替自己降門檻。
+    寫回 payload["_profile"],後面的架構檢查讀的就是這一份。"""
+    import copy
+    own = _base_profile(repo, base) or {}
+    prof = _deep_merge(copy.deepcopy(_PROFILE_NEUTRAL), own)
+    prof["_declared"], prof["_ref"] = sorted(own), base
+    floor = (_registry_project(repo, base).get("project") or {}).get("qualityFloor") or {}
+    prof["qualityBar"], _ = _clamp_quality_floor(floor or _PROFILE_NEUTRAL["qualityBar"], prof["qualityBar"])
+    payload["_profile"] = prof
+    return prof
+
+
+def _service_test_flow(payload, repo, branch, base, svc):
+    """沒有網頁畫面的產品的 Test 關:PR 的程式碼在 **agent-dind** 裡跑它自己宣告的 compose 測試。
+
+    為什麼是 agent-dind:PR 的程式是 AI 寫的,compose 檔能掛主機目錄、能接主堆疊的網路。那間 docker
+    連得到外網、連不到主堆疊(2026-12-26 實測),所以不論 PR 寫了什麼都碰不到 AI-BPM。沒有那間就不測,
+    不退回主機的 docker。
+
+    怎麼測由 base 說了算:compose 檔與 `protected` 列的檔一律換回主線版本,PR 不能把自己的考卷改簡單。
+    回傳與 test_flow 同一個形狀;Sonar 由這個產品自己的 CI 跑(ci.expected 會等它)。"""
+    def stop(reason, field):
+        return {"allPass": False, "total": 0, "passed": 0, "disposition": "escalate", "reason": reason,
+                "blockingReasons": [{"gate": "test", "field": field, "value": reason[:300]}]}
+    if not branch:
+        return stop("沒有 PR 分支,沒有東西可測", "prBranchUnknown")
+    if not os.path.exists(WALL_DIND_SOCK):
+        return stop("隔離用的 docker(agent-dind)不在,不退回主機的 docker", "isolatedDocker")
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG")}   # 不帶任何金鑰進測試
+    env["DOCKER_HOST"] = "unix://" + WALL_DIND_SOCK
+    piid = "".join(c for c in str(payload.get("_piid") or _pv(payload, "slug") or "adhoc").lower()
+                   if c.isalnum() or c == "-")[:36] or "adhoc"
+    proj, cname = "svc-" + piid, "svc-%s-run" % piid
+    tmp = tempfile.mkdtemp(prefix="svc-test-")
+    wd = os.path.join(tmp, "repo")
+    compose = ["docker", "compose", "-p", proj, "-f", svc["compose"]]
+
+    def run(cmd, timeout, **k):
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **k)
+    try:
+        c = run(["git", "clone", "--depth", "1", "--branch", branch, _gh_url(repo), wd], 600)
+        if c.returncode != 0:
+            return stop("拿不到 PR 的程式碼:" + _redact_secrets((c.stderr or "")[-300:]), "clone")
+        f = run(["git", "-C", wd, "fetch", "--depth", "1", "origin", base], 300)
+        changed = []
+        if f.returncode == 0:
+            changed = [x for x in run(["git", "-C", wd, "diff", "--name-only", "FETCH_HEAD", "--", *svc["protected"]],
+                                      60).stdout.splitlines() if x]
+            f = run(["git", "-C", wd, "checkout", "FETCH_HEAD", "--", *svc["protected"]], 60)
+        if f.returncode != 0:
+            return stop("換不回主線的測試定義:" + _redact_secrets((f.stderr or "")[-300:]), "protected")
+        if run(["docker", "info"], 60, env=env).returncode != 0:
+            return stop("隔離用的 docker 沒有回應", "isolatedDocker")
+        run(["docker", "rm", "-f", cname], 120, env=env)
+        b = run(compose + ["build", svc["service"]], 2400, cwd=wd, env=env)
+        out = (b.stdout or "") + (b.stderr or "")
+        code, stage = b.returncode, "build"
+        if code == 0:
+            r = run(compose + ["run", "-T", "--name", cname, svc["service"]], 3600, cwd=wd, env=env)
+            out, code, stage = (r.stdout or "") + (r.stderr or ""), r.returncode, "test"
+        ok, bad, fails = _parse_test_output(out)
+        lcov = os.path.join(tmp, "lcov.info")
+        run(["docker", "cp", "%s:%s" % (cname, svc["lcov"]), lcov], 300, env=env)
+        cov = _lcov_percent(lcov)
+        prof = _service_bar(payload, repo, base)
+        want = float(prof["qualityBar"].get("coverage", 80))
+        why = []
+        if code != 0:
+            # 137 = 被強制停掉。2026-12-26 第一次實跑就是這樣,而結尾只有無關的警告,讀起來像程式寫錯。
+            killed = "(被強制停掉,多半是記憶體不夠,不是測試判錯)" if code == 137 else ""
+            why.append(("tests", "%s 失敗(exit %s)%s:%s" % ("編譯" if stage == "build" else "測試", code, killed,
+                                                           _redact_secrets(out[-1500:]))))
+        elif not ok:
+            why.append(("tests", "測試跑完但一個都沒數到 —— 沒跑不等於通過"))
+        if stage == "test" and cov is None:
+            why.append(("coverage", "沒有覆蓋率報告(%s)" % svc["lcov"]))
+        elif cov is not None and cov < want:
+            why.append(("coverage", "覆蓋率 %.1f%% 低於 %.0f%%" % (cov, want)))
+        try:
+            aq = _arch_qube(payload, wd)
+        except Exception as e:                                   # noqa: BLE001
+            aq = {"applicable": True, "ran": False, "reason": "agent-side error: %s" % e, "notRun": 1}
+        if not aq.get("applicable"):
+            why.append(("archQube", "沒有宣告要檢查架構的目錄(archQube.targets)"))
+        elif not aq.get("ran") or aq.get("fail") or aq.get("notRun"):
+            why.append(("archQube", "架構檢查沒過或沒跑成:" + json.dumps(aq, ensure_ascii=False)[:600]))
+        rep = {"mode": "service", "allPass": not why, "total": ok + bad, "passed": ok, "failures": fails,
+               "coverage": cov, "archQube": aq, "featureTests": True, "testcasesSource": "repo",
+               "scenarioRan": False, "prBackendTested": True, "prBackendApplicable": True,
+               "isolated": "agent-dind", "protectedRestored": changed,
+               "sonar": {"applicable": False, "reason": "由這個產品自己的 CI 跑,見 prCi"},
+               "blockingReasons": [{"gate": g, "field": g, "value": v} for g, v in why]}
+        if why:
+            rep["reason"] = ";".join(v for _, v in why)[:2500]
+    except Exception as e:                                       # noqa: BLE001
+        rep = stop("測試沒跑完:" + _redact_secrets(str(e))[:400], "serviceTest")
+    finally:
+        for cmd in (["docker", "rm", "-f", cname],
+                    ["docker", "compose", "-p", proj, "down", "--remove-orphans"]):
+            try:
+                subprocess.run(cmd, capture_output=True, timeout=300, env=env)
+            except Exception as e:                               # noqa: BLE001
+                print("[agent-task-node] service-test cleanup: %s" % e, flush=True)
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("[agent-task-node] service-test %s %s: allPass=%s %s/%s coverage=%s %s"
+          % (repo, branch, rep["allPass"], rep["passed"], rep["total"], rep.get("coverage"),
+             (rep.get("reason") or "")[:300]), flush=True)
+    _fold_ci(rep, _pr_ci(repo, branch, base))
+    _fold_doc_trace(rep, payload, "")
+    _post_commit_status(repo, branch, rep)
+    return rep
+
+
 def test_flow(payload):
     """do_test node (P-SDLC): run the dedicated playwright runner image via the mounted docker.sock.
     T4: when a PR branch is known, the runner clones + builds it and serves a preview so e2e run
@@ -9386,6 +9614,18 @@ def test_flow(payload):
             "blockingReasons": [{"gate": "test", "field": "prBranchUnknown",
                                  "value": pr_ref.group(0)}]}, ensure_ascii=False)}
     base = _pv(payload, "base", "main") or "main"
+    if not _is_home(repo):
+        base_prof = _base_profile(repo, base)
+        svc = _service_decl(base_prof)
+        if svc:
+            return _service_test_flow(payload, repo, branch, base, svc)
+        if not _disposable_decl(base_prof):
+            # 往下走會拿 AI-BPM 的主堆疊來測別人的產品 —— 會寫到它,而且綠燈毫無意義。
+            return {"testReport": json.dumps({
+                "allPass": False, "total": 0, "passed": 0, "disposition": "escalate",
+                "reason": "%s 沒有宣告怎麼測,沒有測(不拿 AI-BPM 的主堆疊代替)" % repo,
+                "blockingReasons": [{"gate": "test", "field": "testNotDeclared", "value": repo}]},
+                ensure_ascii=False)}
     main_gate = _main_gate(payload, pr_ref, branch, base)   # base 分支自己的 CI 在量它 —— 見 _main_gate
     # A PR that changes the backend gets its OWN read-API built and pointed at; otherwise the
     # deployed one stays the right target and nothing extra is paid. `teardown` runs in the
@@ -10548,7 +10788,7 @@ def server_merge(pr_url, judged, gh=None):
             return done(False, "Not merged: checks on %s: %d total, %d failing, %d pending"
                         % (sha[:12], len(checks), fail, pend))
         green = {c.get("context") for c in checks if str(c.get("state") or "").lower() == "success"}
-        missing = [c for c in _MERGE_EXPECTED.get(repo, ()) if c not in green]
+        missing = [c for c in _expected_checks(repo, (pr.get("base") or {}).get("ref") or "main") if c not in green]
         if missing:
             return done(False, "Not merged: expected checks missing: %s" % ", ".join(missing))
         # UNSTABLE = 上面兩份清單以外還有檢查(別的 GitHub App)沒過。

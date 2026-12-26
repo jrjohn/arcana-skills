@@ -59,7 +59,9 @@ BRANCH = 'main'
 
 
 def profile(**over):
-    p = {'_ref': '.arcana/project.json', 'app': {}, 'nav': {}, 'flow': {}}
+    # 別的產品一定要宣告怎麼測(2026-12-26,見 multi_product_selftest);這裡量的是其他規矩。
+    p = {'_ref': '.arcana/project.json', 'app': {}, 'nav': {}, 'flow': {},
+         'test': {'disposableStack': {'dir': 'deploy'}}}
     p.update(over)
     return p
 

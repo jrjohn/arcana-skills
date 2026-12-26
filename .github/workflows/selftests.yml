@@ -51,6 +51,8 @@ jobs:
       # AI 說可以不代表就合:草稿、衝突、換過 commit、缺檢查、紅燈都要擋。GitHub 全是假的。
       - name: server_merge_selftest.py
         run: python3 server_merge_selftest.py
+      - name: multi_product_selftest.py
+        run: python3 multi_product_selftest.py
 
       - name: review_artifacts_selftest.py
         run: python3 review_artifacts_selftest.py
