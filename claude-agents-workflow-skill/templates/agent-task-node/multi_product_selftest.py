@@ -69,6 +69,7 @@ for n in ("_start_pr_backend", "_start_disposable_stack", "_scenario_autofill"):
 SOCK = tempfile.NamedTemporaryFile(); m.WALL_DIND_SOCK = SOCK.name
 GREEN = "test a::tc_abc_001_2_works ... ok\ntest result: ok. 7 passed; 0 failed; 0 ignored\ntest result: ok. 5 passed; 0 failed;\n"
 calls = []
+DIFF, CASES = "", []
 def world(out=GREEN, rc=0, build=0, lcov="LF:100\nLH:90\n", aq=None, sock=True, pr_profile=None):
     calls.clear()
     m.WALL_DIND_SOCK = SOCK.name if sock else "/nonexistent.sock"
@@ -76,6 +77,7 @@ def world(out=GREEN, rc=0, build=0, lcov="LF:100\nLH:90\n", aq=None, sock=True, 
     def fake(cmd, **k):
         calls.append((list(cmd), k)); c = " ".join(cmd)
         if cmd[0] == "git":
+            if "-U0" in cmd: return R(0, DIFF)
             return R(0, "server/Dockerfile.test\n" if " diff " in c else "")
         if cmd[0] == "docker":
             if " build " in c: return R(build, "error[E0425]" if build else "")
@@ -111,6 +113,31 @@ check("覆蓋率 79 → 不綠", lambda: "coverage" in g(world(lcov="LF:100\nLH:
 low = {**json.loads(json.dumps(BASE)), "qualityBar": {"coverage": 10}, "archQube": {"targets": []}}
 check("PR 自己降門檻、拿掉架構檢查 → 沒有用", lambda: g(world(lcov="LF:100\nLH:79\n", pr_profile=low)) == {"coverage"})
 check("架構沒過 → 不綠", lambda: "archQube" in g(world(aq={"applicable": True, "ran": True, "fail": 1})))
+# 新功能要有自己的驗證:每一條都先餵壞的例子,看它會不會紅。
+m._fold_doc_trace = lambda rep, p, g: {**rep, "docTrace": {"cases": m._tc_results(CASES, rep, "", "")}} if CASES and not rep.update(docTrace={"cases": m._tc_results(CASES, rep, "", "")}) else rep
+F = "server/crates/im-core/src/room.rs"
+DIFF = "+++ b/%s\n@@ -0,0 +1,4 @@\n+a\n+b\n+c\n+d\n+++ b/server/crates/im-core/tests/room.rs\n@@ -1 +1,9 @@\n" % F
+OLD = "SF:/app/crates/im-core/src/old.rs\nDA:1,1\nLF:100\nLH:95\nend_of_record\n"
+LC = OLD + "SF:/app/crates/im-core/src/room.rs\nDA:1,1\nDA:2,1\nDA:3,2\nDA:4,%d\nLF:4\nLH:4\n"
+tc = lambda i, how="測試": {"id": i, "req": "REQ-ABC-001", "how": how, "sdd": ["SDD-ABC-001"]}
+CASES = [tc("TC-ABC-001-2")]
+r = world(lcov=LC % 1)
+check("新功能有測、新程式有測到 → 綠", r["allPass"] is True and r["featureTests"] is True and r["newCodeCoverage"] == 100.0)
+check("測試檔不算產品程式", r["changedCode"] == [F])
+r = world(lcov=LC.replace("DA:2,1", "DA:2,0") % 0)
+check("舊程式 95% 蓋不住新程式只有 50% → 不綠", r["coverage"] > 90 and r["newCodeCoverage"] == 50.0 and g(r) == {"featureTests"})
+CASES = [tc("TC-ABC-001-2"), tc("TC-ABC-001-3")]
+r = world(lcov=LC % 1)
+check("少一個測試案例 → 不綠,點名少哪個", g(r) == {"featureTests"} and "TC-ABC-001-3" in r["reason"] and "TC-ABC-001-2、" not in r["reason"])
+check("標成 ignore 的測試不算跑過", lambda: g(world(out=GREEN + "test a::tc_abc_001_3_x ... ignored\n", lcov=LC % 1)) == {"featureTests"})
+check("補上那個測試 → 綠", lambda: world(out=GREEN + "test a::tc_abc_001_3_x ... ok\n", lcov=LC % 1)["allPass"] is True)
+CASES = [tc("TC-ABC-001-2"), tc("TC-ABC-002-1", "檢查")]
+check("驗證方法不是測試的 → 不要求自動測試", lambda: world(lcov=LC % 1)["allPass"] is True)
+CASES = []
+check("改了產品程式卻沒有規格可對 → 不綠", lambda: g(world(lcov=LC % 1)) == {"featureTests"})
+check("新程式不在覆蓋率報告裡 → 說出來", lambda: world(lcov=OLD)["newCodeNotMeasured"] == [F])
+DIFF = "+++ b/README.md\n@@ -1 +1,3 @@\n"
+check("只改文件 → 不要求", lambda: world()["allPass"] is True)
 m._base_profile = lambda repo, base: {}
 und = world()
 check("沒宣告怎麼測 → 不測、不碰主堆疊", und["disposition"] == "escalate" and not calls)

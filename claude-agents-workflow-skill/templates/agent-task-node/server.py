@@ -5311,10 +5311,13 @@ def _tc_results(rows, rep, tests_md, gen):
     bad, skipped = named("failures"), named("testcaseNotRun") | named("testcaseNotApplicable")
     ci = str(_obj(rep.get("prCi")).get("verdict") or "")
     files = {i: f for i, f in re.findall(r"^### (TC-[A-Z0-9-]*\d+).*?^\| \*\*自動測試\*\* \| (.*?) \|$", tests_md, re.S | re.M) if f.startswith("`")}
+    ran = rep.get("passedCases")                 # 服務型產品:真的跑過而且通過的編號。有這份就只認它,不認「檔案裡寫了編號」。
     out = []
     for c in rows:
         i = c["id"]
-        if i in bad:
+        if ran is not None and i not in bad:
+            got = ("通過", "測試關實際跑過") if i in ran else ("沒有自動測試", "驗證方法:%s" % c["how"])
+        elif i in bad:
             got = ("不通過", "測試關的畫面測試")
         elif i in skipped:
             got = ("沒跑", "測試關的畫面測試")
@@ -5324,7 +5327,7 @@ def _tc_results(rows, rep, tests_md, gen):
             got = ({"green": "通過", "red": "CI 紅,要看哪一支"}.get(ci, "CI 還沒有結果"), files[i])
         else:
             got = ("沒有自動測試", "驗證方法:%s" % c["how"])
-        out.append({"id": i, "req": c["req"], "sdd": "、".join(c["sdd"]), "result": got[0], "evidence": got[1]})
+        out.append({"id": i, "req": c["req"], "how": c["how"], "sdd": "、".join(c["sdd"]), "result": got[0], "evidence": got[1]})
     return out
 
 
@@ -9446,17 +9449,104 @@ def _main_gate_skipped(what):
 
 
 def _parse_test_output(text):
-    """測試輸出 → (通過數, 失敗數, 失敗清單)。cargo 每個測試檔一行 `test result:`,全部加總。"""
+    """測試輸出 → (通過數, 失敗數, 失敗清單, 通過的測試案例編號)。cargo 每個測試檔一行 `test result:`,全部加總。"""
     text = re.sub(r"\x1b\[[0-9;]*m", "", text or "")
     ok = bad = 0
     for a, b in re.findall(r"test result: \w+\. (\d+) passed; (\d+) failed", text):
         ok, bad = ok + int(a), bad + int(b)
-    fails = []
-    for name in re.findall(r"^test (\S+)(?: - should panic)? \.\.\. FAILED", text, re.M):
-        # Rust 的函式名不能有 `-`:TC-ABC-001-2 寫成 tc_abc_001_2,這裡換回來給文件追溯用。
-        m = re.search(r"\btc_((?:[a-z0-9]+_)*?\d+_\d+)(?=_|\b)", name.split("::")[-1])
-        fails.append({"id": "TC-" + m.group(1).upper().replace("_", "-") if m else name, "name": name})
-    return ok, bad, fails
+
+    def named(word):
+        for name in re.findall(r"^test (\S+)(?: - should panic)? \.\.\. %s$" % word, text, re.M):
+            # Rust 的函式名不能有 `-`:TC-ABC-001-2 寫成 tc_abc_001_2,這裡換回來給文件追溯用。
+            m = re.search(r"\btc_((?:[a-z0-9]+_)*?\d+_\d+)(?=_|\b)", name.split("::")[-1])
+            yield "TC-" + m.group(1).upper().replace("_", "-") if m else None, name
+    fails = [{"id": i or n, "name": n} for i, n in named("FAILED")]
+    return ok, bad, fails, {i for i, _ in named("ok") if i} - {f["id"] for f in fails}
+
+
+_CODE_EXT = (".rs", ".go", ".java", ".kt", ".swift", ".cs", ".py", ".ts", ".tsx", ".js")
+
+
+def _is_product_code(path):
+    """產品程式(不是測試、不是文件)。"""
+    parts = path.lower().split("/")
+    stem = os.path.splitext(parts[-1])[0]
+    return path.endswith(_CODE_EXT) and not ({"tests", "test"} & set(parts[:-1])) \
+        and not stem.endswith(("_test", "_tests", ".spec", ".test"))
+
+
+def _added_lines(diff):
+    """`git diff -U0` → {檔案: {新增的行號}}。"""
+    out, cur = {}, None
+    for ln in (diff or "").splitlines():
+        if ln.startswith("+++ "):
+            cur = ln[6:] if ln.startswith("+++ b/") else None
+        m = re.match(r"@@ -\S+ \+(\d+)(?:,(\d+))? @@", ln)
+        if m and cur:
+            a, n = int(m.group(1)), int(m.group(2) or 1)
+            if n:
+                out.setdefault(cur, set()).update(range(a, a + n))
+    return out
+
+
+def _new_code_coverage(lcov, added):
+    """新增的行有多少被測到 → (百分比或 None, 覆蓋率報告裡找不到的檔)。
+
+    看整體覆蓋率擋不住「新功能一行都沒測」:舊程式的高分會把它蓋過去。"""
+    hits, cur = {}, None
+    try:
+        with open(lcov, encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                if ln.startswith("SF:"):
+                    cur = hits.setdefault(ln[3:].strip(), {})
+                elif ln.startswith("DA:") and cur is not None:
+                    a, b = ln[3:].strip().split(",")[:2]
+                    cur[int(a)] = max(cur.get(int(a), 0), int(b))
+    except (OSError, ValueError):
+        return None, sorted(added)
+    total = hit = 0
+    missing = []
+    for path, lines in added.items():
+        # 報告裡是容器內的路徑(/app/crates/…),repo 裡是 server/crates/…:從最長的尾巴開始比。
+        parts = path.split("/")
+        d = next((h for k in range(len(parts) - 1) for sf, h in hits.items()
+                  if sf.endswith("/" + "/".join(parts[k:]))), None)
+        if d is None:
+            missing.append(path)
+            continue
+        got = [d[n] for n in lines if n in d]
+        total, hit = total + len(got), hit + sum(1 for x in got if x)
+    return (round(100.0 * hit / total, 1) if total else None), sorted(missing)
+
+
+def _fold_feature_tests(rep, want):
+    """新功能要有自己的驗證(2026-12-26 John)。「全部測試都過」可能全是舊測試,所以另外查。
+
+    · 規格裡驗證方法是「測試」的每一條,都要有一個真的跑過而且通過的測試;
+    · 新增的程式自己的覆蓋率也要到及格線;
+    · 改了產品程式卻沒有規格可以對 → 不知道該驗什麼,不算過。"""
+    code = rep.get("changedCode")
+    if code is None:                                              # 測試沒跑到這一步,前面已經擋了
+        rep["featureTests"] = False
+        return rep
+    why = []
+    cases = _obj(rep.get("docTrace")).get("cases") or []
+    untested = [c["id"] for c in cases if c["result"] != "通過" and "測試" in c["how"]]
+    if untested:
+        why.append("這些測試案例沒有「真的跑過而且通過」的測試:%s(測試函式名要帶編號,TC-ABC-001-2 寫成 tc_abc_001_2_…;"
+                   "標成 ignore 的不算)" % "、".join(untested[:30]))
+    if code and not cases:
+        why.append("改了 %d 個產品程式檔,但沒有測試案例可以對 —— 不知道新功能該驗什麼" % len(code))
+    cov = rep.get("newCodeCoverage")
+    if cov is not None and cov < want:
+        why.append("新增的程式只有 %.1f%% 被測到,低於 %.0f%%" % (cov, want))
+    rep["featureTests"] = not why
+    if why:
+        rep["allPass"] = False
+        text = ";".join(why)
+        rep.setdefault("blockingReasons", []).append({"gate": "featureTests", "field": "featureTests", "value": text})
+        rep["reason"] = ";".join(x for x in (rep.get("reason"), text) if x)[:2500]
+    return rep
 
 
 def _lcov_percent(path):
@@ -9511,19 +9601,24 @@ def _service_test_flow(payload, repo, branch, base, svc):
     tmp = tempfile.mkdtemp(prefix="svc-test-")
     wd = os.path.join(tmp, "repo")
     compose = ["docker", "compose", "-p", proj, "-f", svc["compose"]]
+    want = 80.0
 
     def run(cmd, timeout, **k):
         return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **k)
     try:
-        c = run(["git", "clone", "--depth", "1", "--branch", branch, _gh_url(repo), wd], 600)
+        c = run(["git", "clone", "--branch", branch, _gh_url(repo), wd], 600)   # 要完整歷史才算得出這個 PR 新增了哪幾行
         if c.returncode != 0:
             return stop("拿不到 PR 的程式碼:" + _redact_secrets((c.stderr or "")[-300:]), "clone")
-        f = run(["git", "-C", wd, "fetch", "--depth", "1", "origin", base], 300)
+        f = run(["git", "-C", wd, "fetch", "origin", base], 300)
         changed = []
         if f.returncode == 0:
             changed = [x for x in run(["git", "-C", wd, "diff", "--name-only", "FETCH_HEAD", "--", *svc["protected"]],
                                       60).stdout.splitlines() if x]
             f = run(["git", "-C", wd, "checkout", "FETCH_HEAD", "--", *svc["protected"]], 60)
+            d = run(["git", "-C", wd, "diff", "-U0", "FETCH_HEAD...HEAD"], 120)
+            if d.returncode != 0:
+                return stop("算不出這個 PR 新增了哪幾行:" + _redact_secrets((d.stderr or "")[-300:]), "diff")
+            added = {p: n for p, n in _added_lines(d.stdout).items() if _is_product_code(p)}
         if f.returncode != 0:
             return stop("換不回主線的測試定義:" + _redact_secrets((f.stderr or "")[-300:]), "protected")
         if run(["docker", "info"], 60, env=env).returncode != 0:
@@ -9535,10 +9630,11 @@ def _service_test_flow(payload, repo, branch, base, svc):
         if code == 0:
             r = run(compose + ["run", "-T", "--name", cname, svc["service"]], 3600, cwd=wd, env=env)
             out, code, stage = (r.stdout or "") + (r.stderr or ""), r.returncode, "test"
-        ok, bad, fails = _parse_test_output(out)
+        ok, bad, fails, passed_cases = _parse_test_output(out)
         lcov = os.path.join(tmp, "lcov.info")
         run(["docker", "cp", "%s:%s" % (cname, svc["lcov"]), lcov], 300, env=env)
         cov = _lcov_percent(lcov)
+        new_cov, unmeasured = _new_code_coverage(lcov, added)
         prof = _service_bar(payload, repo, base)
         want = float(prof["qualityBar"].get("coverage", 80))
         why = []
@@ -9562,7 +9658,8 @@ def _service_test_flow(payload, repo, branch, base, svc):
         elif not aq.get("ran") or aq.get("fail") or aq.get("notRun"):
             why.append(("archQube", "架構檢查沒過或沒跑成:" + json.dumps(aq, ensure_ascii=False)[:600]))
         rep = {"mode": "service", "allPass": not why, "total": ok + bad, "passed": ok, "failures": fails,
-               "coverage": cov, "archQube": aq, "featureTests": True, "testcasesSource": "repo",
+               "coverage": cov, "archQube": aq, "testcasesSource": "repo", "changedCode": sorted(added),
+               "newCodeCoverage": new_cov, "newCodeNotMeasured": unmeasured, "passedCases": sorted(passed_cases),
                "scenarioRan": False, "prBackendTested": True, "prBackendApplicable": True,
                "isolated": "agent-dind", "protectedRestored": changed,
                "sonar": {"applicable": False, "reason": "由這個產品自己的 CI 跑,見 prCi"},
@@ -9584,6 +9681,7 @@ def _service_test_flow(payload, repo, branch, base, svc):
              (rep.get("reason") or "")[:300]), flush=True)
     _fold_ci(rep, _pr_ci(repo, branch, base))
     _fold_doc_trace(rep, payload, "")
+    _fold_feature_tests(rep, want)
     _post_commit_status(repo, branch, rep)
     return rep
 
