@@ -1399,6 +1399,26 @@ _LOOP_DRIVE_LOCK = threading.Lock()
 _LOOP_DRIVE_SINCE = [None]
 
 
+_SELF_SRC = "claude-agents-workflow-skill/templates/agent-task-node"
+
+
+def _node_drift():
+    """正在跑的這份節點程式是不是 arcana-skills main 上的那一份。一樣 → None;不一樣或問不到 → 一句話。
+
+    2026-12-24:#143 合併後隔天才裝上,中間兩輪共 767 分鐘都死在它已經修好的問題上(30 天內跑到舊版的有 5 輪)。
+    比 git blob 指紋,不比時間:合併會改時間,內容不會騙人。"""
+    try:
+        with open(os.path.abspath(__file__), "rb") as f:
+            body = f.read()
+    except OSError as e:
+        return "讀不到自己的程式:%s" % e
+    mine = hashlib.sha1(b"blob %d\0" % len(body) + body).hexdigest()
+    main = (_repo_blobs("jrjohn/arcana-skills", "main", _SELF_SRC) or {}).get("server.py")
+    if not main:
+        return "問不到 arcana-skills main 上的版本 —— 不知道是不是最新,不當成是"
+    return None if mine == main else "節點程式不是 main 的最新版(跑的 %s,main %s),等它裝好再開" % (mine[:8], main[:8])
+
+
 def loop_drive(payload, fetch=None, run=None):
     """跑一次驅動器。`fetch` / `run` 可注入(自檢用);預設是 gh 取檔、python3 執行。"""
     if os.path.exists(_LOOP_PAUSE_FILE):
@@ -1410,6 +1430,10 @@ def loop_drive(payload, fetch=None, run=None):
                           % (_LOOP_DRIVE_SINCE[0] or "?"), "stderr": ""}
     _LOOP_DRIVE_SINCE[0] = time.strftime("%H:%M:%S")
     try:
+        stale = _node_drift()
+        if stale:                       # 開輪之前就擋:開了才擋,那張單會白算一次失敗
+            return {"verdict": "braked", "started": False, "exitCode": None, "instance": None, "issue": None,
+                    "report": "  ✘ 裝的是不是最新版:%s\n" % stale, "stderr": ""}
         return _loop_drive_once(payload, fetch, run)
     finally:
         _LOOP_DRIVE_SINCE[0] = None
