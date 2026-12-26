@@ -105,6 +105,7 @@ check("零個測試 → 不綠", lambda: "tests" in g(world(out="test result: ok
 check("編譯失敗 → 不綠,不升級(implement 修得動)", lambda: world(build=1)["allPass"] is False and "disposition" not in world(build=1))
 bad = world(out="test a::tc_abc_001_2_works ... FAILED\ntest result: FAILED. 6 passed; 1 failed;", rc=101)
 check("測試失敗 → 點名測試案例編號", bad["allPass"] is False and bad["failures"][0]["id"] == "TC-ABC-001-2")
+check("測試被強制停掉 → 說是記憶體,不說程式錯", lambda: "記憶體" in world(out="warning: unused", rc=137)["reason"] and "記憶體" not in world(out="x", rc=101)["reason"])
 check("沒有覆蓋率 → 不綠", lambda: "coverage" in g(world(lcov=None)))
 check("覆蓋率 79 → 不綠", lambda: "coverage" in g(world(lcov="LF:100\nLH:79\n")))
 low = {**json.loads(json.dumps(BASE)), "qualityBar": {"coverage": 10}, "archQube": {"targets": []}}

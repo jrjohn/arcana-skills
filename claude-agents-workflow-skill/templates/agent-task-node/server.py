@@ -9543,8 +9543,10 @@ def _service_test_flow(payload, repo, branch, base, svc):
         want = float(prof["qualityBar"].get("coverage", 80))
         why = []
         if code != 0:
-            why.append(("tests", "%s 失敗(exit %s):%s" % ("編譯" if stage == "build" else "測試", code,
-                                                         _redact_secrets(out[-1500:]))))
+            # 137 = 被強制停掉。2026-12-26 第一次實跑就是這樣,而結尾只有無關的警告,讀起來像程式寫錯。
+            killed = "(被強制停掉,多半是記憶體不夠,不是測試判錯)" if code == 137 else ""
+            why.append(("tests", "%s 失敗(exit %s)%s:%s" % ("編譯" if stage == "build" else "測試", code, killed,
+                                                           _redact_secrets(out[-1500:]))))
         elif not ok:
             why.append(("tests", "測試跑完但一個都沒數到 —— 沒跑不等於通過"))
         if stage == "test" and cov is None:
