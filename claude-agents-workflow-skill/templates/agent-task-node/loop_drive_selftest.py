@@ -28,6 +28,8 @@ print("  server.py import 成功(分派名單與分派鏈一致)")
 # C 組自己會換成真的暫停檔。
 m._LOOP_PAUSE_FILE = os.path.join(tempfile.mkdtemp(), "no-such-pause-file")
 
+real_drift, m._node_drift = m._node_drift, lambda: None      # 其他組不看版本;F 組看
+
 ok = fail = 0
 def check(label, cond):
     global ok, fail
@@ -83,6 +85,21 @@ def boom(argv, env):
     raise subprocess.TimeoutExpired(argv, 300)
 r = m.loop_drive({}, fetch=lambda: proc(0, DRIVER), run=boom)
 check("驅動器逾時 → notRun(暫存檔照樣清掉)", r["verdict"] == "notRun")
+
+print("F 組 —— 裝的是不是 main 最新版")
+import hashlib
+body = open(os.path.join(D, "server.py"), "rb").read()
+same = hashlib.sha1(b"blob %d\0" % len(body) + body).hexdigest()
+keep = m._repo_blobs
+for label, blobs, want in (("和 main 相同 → 照常開", {"server.py": same}, "started"),
+                           ("和 main 不同 → 不開", {"server.py": "0" * 40}, "braked"),
+                           ("問不到 main → 不開(問不到不等於最新)", None, "braked"),
+                           ("main 上找不到這個檔 → 不開", {"x": same}, "braked")):
+    m._repo_blobs, m._node_drift = (lambda *a, b=blobs: b), real_drift
+    calls.clear()
+    r = m.loop_drive({}, fetch=lambda: proc(0, DRIVER), run=runner(0, "     ✓ 已開:abcdef12\n"))
+    check(label, r["verdict"] == want and bool(calls) == (want == "started"))
+m._repo_blobs, m._node_drift = keep, lambda: None
 
 print("C 組 —— 暫停")
 pause = tempfile.NamedTemporaryFile(delete=False); pause.close()
