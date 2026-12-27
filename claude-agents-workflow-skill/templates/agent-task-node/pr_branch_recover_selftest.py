@@ -33,7 +33,7 @@ for f, v in {"_start_pr_backend": lambda repo, branch, base, piid, net: (None, l
              "_testcases_cache_path": lambda p: "/nonexistent", "_sdd_files": lambda p: [],
              "_gen_journeys": lambda p: "", "_gen_api_checks": lambda p: "",
              "_arch_qube": lambda p: {"applicable": False}, "_sonar": lambda p: {"applicable": False},
-             "_fold_ci": lambda rep, ci: None, "_pr_ci": lambda *a: {}, "_post_commit_status": lambda *a: None}.items():
+             "_fold_ci": lambda rep, ci: None, "_pr_ci": lambda *a, **k: {}, "_post_commit_status": lambda *a: None}.items():
     setattr(m, f, v)
 
 URL = "https://github.com/jrjohn/arcana-ai-bpm/pull/750"

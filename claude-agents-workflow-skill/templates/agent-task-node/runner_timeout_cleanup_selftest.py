@@ -32,7 +32,7 @@ for f, v in {"_start_pr_backend": lambda repo, branch, base, piid, net: (None, l
              "_testcases_cache_path": lambda p: "/nonexistent", "_sdd_files": lambda p: [],
              "_gen_journeys": lambda p: "", "_gen_api_checks": lambda p: "",
              "_arch_qube": lambda p: {"applicable": False}, "_sonar": lambda p: {"applicable": False},
-             "_fold_ci": lambda rep, ci: None, "_pr_ci": lambda *a: {}, "_post_commit_status": lambda *a: None,
+             "_fold_ci": lambda rep, ci: None, "_pr_ci": lambda *a, **k: {}, "_post_commit_status": lambda *a: None,
              # base 的設定檔、PR 檔案清單都要打網路 —— aaf main 12-12 起宣告了 test.disposableStack,
              # 不擋的話 test_flow 會真的 clone PR、真的起拋棄式後端(12-12 實測:clone 了、因分支不存在才停)。
              "_base_profile": lambda repo, base: {}, "_touches_backend": lambda *a, **k: False,
