@@ -738,6 +738,7 @@ def _service_decl(profile):
     compose = str(d["compose"]).strip()
     return {"compose": compose, "service": str(d["service"]).strip(),
             "lcov": str(d.get("lcov") or "/app/coverage/lcov.info").strip(),
+            "lcovAll": str(d.get("lcovAll") or "").strip(),          # 一個檔都沒跳過的報告:新程式用這份量
             "protected": sorted({compose, *[str(x).strip() for x in d.get("protected") or [] if str(x).strip()]})}
 
 
@@ -9513,6 +9514,26 @@ def _added_lines(diff):
     return out
 
 
+def _needs_measuring(diff, files):
+    """覆蓋率報告裡找不到的檔 → 其中真的有程式要量的。
+
+    Rust 只有宣告的檔(mod、struct、trait 的簽名)本來就不會出現在報告裡;有函式內容卻不在 = 沒人量它。
+    別的語言分不出來,一律當成要量。"""
+    text, cur = {}, None
+    for ln in (diff or "").splitlines():
+        if ln.startswith("+++ "):
+            cur = ln[6:] if ln.startswith("+++ b/") else None
+        elif cur and ln.startswith("+"):
+            text[cur] = text.get(cur, "") + ln[1:] + "\n"
+
+    def real(p):
+        if p.endswith("/build.rs"):                                # 編譯時才跑,工具量不到
+            return False
+        t = re.sub(r"//[^\n]*", "", text.get(p, ""))
+        return bool(re.search(r"\bfn\s+\w+[^;{]*\{", re.sub(r"\[[^\[\]]*\]", "", t)) if p.endswith(".rs") else t.strip())
+    return [p for p in files if real(p)]
+
+
 def _new_code_coverage(lcov, added):
     """新增的行有多少被測到 → (百分比或 None, 覆蓋率報告裡找不到的檔)。
 
@@ -9564,6 +9585,9 @@ def _fold_feature_tests(rep, want):
     cov = rep.get("newCodeCoverage")
     if cov is not None and cov < want:
         why.append("新增的程式只有 %.1f%% 被測到,低於 %.0f%%" % (cov, want))
+    lost = rep.get("newCodeNotMeasured") or []
+    if lost:
+        why.append("這些新程式不在覆蓋率報告裡,不知道有沒有測到:%s" % "、".join(lost[:30]))
     rep["featureTests"] = not why
     if why:
         rep["allPass"] = False
@@ -9658,7 +9682,12 @@ def _service_test_flow(payload, repo, branch, base, svc):
         lcov = os.path.join(tmp, "lcov.info")
         run(["docker", "cp", "%s:%s" % (cname, svc["lcov"]), lcov], 300, env=env)
         cov = _lcov_percent(lcov)
-        new_cov, unmeasured = _new_code_coverage(lcov, added)
+        lcov_new = lcov
+        if svc["lcovAll"]:                                         # 宣告了就要拿得到;拿不到 = 新程式全部沒量到
+            lcov_new = os.path.join(tmp, "lcov-all.info")
+            run(["docker", "cp", "%s:%s" % (cname, svc["lcovAll"]), lcov_new], 300, env=env)
+        new_cov, unmeasured = _new_code_coverage(lcov_new, added)
+        unmeasured = _needs_measuring(d.stdout, unmeasured)
         prof = _service_bar(payload, repo, base)
         want = float(prof["qualityBar"].get("coverage", 80))
         why = []
