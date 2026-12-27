@@ -63,7 +63,7 @@ m._pr_url_and_branch = lambda p, recover=False: ("https://github.com/%s/pull/1" 
 m._ensure_checkout = lambda p: (_ for _ in ()).throw(AssertionError("不該用共用的 checkout"))
 m._fold_doc_trace = lambda rep, p, g: rep
 m._post_commit_status = lambda *a: None
-m._pr_ci = lambda *a: {"verdict": "green"}
+m._pr_ci = lambda *a, **k: {"verdict": "green"}
 def boom(*a, **k): raise AssertionError("碰到了 AI-BPM 的測試路線")
 for n in ("_start_pr_backend", "_start_disposable_stack", "_scenario_autofill"): setattr(m, n, boom)
 SOCK = tempfile.NamedTemporaryFile(); m.WALL_DIND_SOCK = SOCK.name

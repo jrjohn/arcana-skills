@@ -1442,7 +1442,7 @@ def loop_drive(payload, fetch=None, run=None):
 
 
 def _loop_drive_once(payload, fetch, run):
-    repo = str(payload.get("repo") or os.environ.get("LOOP_REPO") or "jrjohn/arcana-ai-bpm")
+    repo = str(_pv(payload, "repo") or os.environ.get("LOOP_REPO") or "jrjohn/arcana-ai-bpm")
     start = str(payload.get("dryRun") or _pv(payload, "dryRun") or "").strip().lower() != "true"
     fetch = fetch or (lambda: subprocess.run(
         ["gh", "api", "-H", "Accept: application/vnd.github.raw",
@@ -2171,7 +2171,7 @@ def prompt_root_cause(p):
 
 def prompt_retro_meeting(p):
     """一輪結束後,一位主持人替出勤的員工各寫最多一條教訓。"""
-    facts = {k: p.get(k) for k in ("outcome", "handoffs", "test", "attempts", "pmReview", "fixPlan")}
+    facts = {k: _pv(p, k, None) for k in ("outcome", "handoffs", "test", "attempts", "pmReview", "fixPlan")}
     facts["consultations"] = consultations_of(p.get("_piid"))
     logbook = p.get("logbook")
     if logbook:
@@ -2264,8 +2264,10 @@ def prompt_pm_review(p):
         "— BLOCKED means 'the pipeline could not produce evidence': the flow re-runs Test once without charging a PM attempt. "
         "Likewise testReport.disposition=escalate (the gate itself could not run) -> BLOCKED naming what did not run in "
         "`feedback`. NEVER BLOCKED when evidence exists and is red — that is NOGO; NEVER BLOCKED for a judgment call — that is HOLD; "
+        "`notAwaited` = the test gate was already red on its own, so this build was deliberately not waited for -> NOGO on "
+        "those other findings, NEVER GO and NOT BLOCKED; "
         "`notApplicable` = this repo has no CI, carry on. Absent is not green — that distinction is the whole "
-        "reason the field has four values. SonarQube remains CONFIRMATORY: do NOT HOLD merely because "
+        "reason the field has more than two values. SonarQube remains CONFIRMATORY: do NOT HOLD merely because "
         "SONARQUBE_TOKEN is unset when the testReport is present. arch-qube>=90 "
         "still applies where it is checkable. Bars unmet -> NOGO(quality).\n"
         "Then the FIVE dimensions: (1) usability - audit the built UI in the diff against the UX rubric; you "
@@ -4255,7 +4257,7 @@ _LOGBOOK_RULE = (
 
 def _books_of(payload):
     """payload 裡的兩本:(process_notes, case_file);沒有的是 None。"""
-    for box in (payload, payload.get("data"), payload.get("design")):
+    for box in (payload, payload.get("data"), _pv(payload, "design", None)):
         if isinstance(box, dict) and ("process_notes" in box or "case_file" in box):
             return box.get("process_notes"), box.get("case_file")
     return None, None
@@ -8371,6 +8373,8 @@ def _post_commit_status(repo, branch, rep):
             caveats.append("PR build RED")
         elif _civ == "notRun":
             caveats.append("PR build not reported")
+        elif _civ == "notAwaited":
+            caveats.append("PR build not awaited (already red)")
         desc = "%s/%s testcases" % (rep.get("passed", 0), rep.get("total", 0))
         if caveats:
             desc += " — unverified: " + ", ".join(caveats)
@@ -9307,6 +9311,8 @@ def _fold_ci(rep, ci):
     """
     rep["prCi"] = ci
     v = (ci or {}).get("verdict")
+    if v == "notAwaited" and rep.get("allPass") is not False:
+        v = ci["verdict"] = "notRun"          # 只有自己已經紅才可以不等;不然就是「沒有結果」,照擋
     if v in ("red", "notRun"):
         rep["allPass"] = False
         rep.setdefault("blockingReasons", []).append({
@@ -9367,13 +9373,22 @@ def _gh_json(args, timeout=90):
     return json.loads(r.stdout or "null")
 
 
-def _pr_ci(repo, branch, base="main"):
+def _own_red(rep):
+    """自己的測試已經紅、而且是程式要改(不是閘沒跑成)→ 這一輪一定要重做,CI 是什麼結果都一樣。"""
+    return rep.get("allPass") is False and rep.get("disposition") != "escalate" and bool(rep.get("blockingReasons"))
+
+
+def _pr_ci(repo, branch, base="main", wait=True):
     """Read this PR's build verdict, waiting a bounded time for it to land.
 
     The wait exists because of the ordering: Implement pushes, CI starts, this node starts
     its own ~25-minute runner, and only then asks. On #212 the Jenkins run finished about 18
     minutes after the runner would have, so asking once and giving up would have produced
     `notRun` on a build that was about to go red — the exact silence being fixed.
+
+    `wait=False`:只看一眼。2026-11-25 ~ 12-23 有 19 輪測試關已經判要重做,還各等 30 分鐘以上的 CI(共約 14 小時) ——
+    重做會推新的版本,那次建置本來就作廢。已經紅的照樣帶回去一起修;還沒好的寫 `notAwaited`
+    (不是 notRun:不是平台壞掉,是我們沒有等)。
     """
     ci = {"applicable": False, "verdict": "notApplicable", "checks": [], "red": [],
           "summary": "", "sha": "", "waitedSecs": 0}
@@ -9384,7 +9399,7 @@ def _pr_ci(repo, branch, base="main"):
         ci["summary"] = "已由 PR_CI_GATE=0 關閉"
         return ci
     try:
-        wait_s = int(os.environ.get("PR_CI_WAIT_SECS", "1800"))
+        wait_s = int(os.environ.get("PR_CI_WAIT_SECS", "1800")) if wait else 0
         ci["sha"] = (_gh_json(["api", "repos/%s/commits/%s" % (repo, branch)]) or {}).get("sha") or ""
         if not ci["sha"]:
             ci["summary"] = "查不到 %s 的 head commit" % branch
@@ -9409,6 +9424,9 @@ def _pr_ci(repo, branch, base="main"):
         if ci["verdict"] == "red":
             ci["summary"] = "; ".join(
                 "%s — %s" % (c["name"], c["detail"] or c["url"]) for c in ci["red"])[:1500]
+        elif ci["verdict"] == "notRun" and not wait:
+            ci["verdict"] = "notAwaited"
+            ci["summary"] = "測試關自己已經判要重做,沒有等這次建置(重做會推新版,到時再看)"
         elif ci["verdict"] == "notRun":
             ci["summary"] = (
                 "該 commit 上%s(base 分支 %s 有 %d 項檢查,代表這個 repo 確實有 CI);"
@@ -9732,7 +9750,7 @@ def _service_test_flow(payload, repo, branch, base, svc):
     print("[agent-task-node] service-test %s %s: allPass=%s %s/%s coverage=%s %s"
           % (repo, branch, rep["allPass"], rep["passed"], rep["total"], rep.get("coverage"),
              (rep.get("reason") or "")[:300]), flush=True)
-    _fold_ci(rep, _pr_ci(repo, branch, base))
+    _fold_ci(rep, _pr_ci(repo, branch, base, wait=not _own_red(rep)))
     _fold_doc_trace(rep, payload, "")
     _fold_feature_tests(rep, want)
     _post_commit_status(repo, branch, rep)
@@ -9987,7 +10005,7 @@ def test_flow(payload):
             if main_gate:
                 rep["mainGate"] = True   # 呼叫者就是 base 的 CI:不等它自己、不貼 arcana/sdlc-test(見 _main_gate)
             else:
-                _fold_ci(rep, _pr_ci(repo, branch, base))
+                _fold_ci(rep, _pr_ci(repo, branch, base, wait=not _own_red(rep)))
                 _fold_doc_trace(rep, payload, gen)
                 _post_commit_status(repo, branch, rep)
             return rep

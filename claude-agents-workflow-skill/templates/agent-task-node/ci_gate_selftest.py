@@ -149,6 +149,35 @@ check("PR_CI_GATE=0 → notApplicable(可關,但預設是開)",
 os.environ.pop("PR_CI_GATE")
 
 
+# ── 5b. 自己已經紅就不等 CI ──────────────────────────────────
+print("\n[5b] 自己已經紅就不等")
+
+_red = lambda **k: {"allPass": False, "blockingReasons": [{"gate": "uiux"}], **k}
+check("要改程式的紅 → 不等", m._own_red(_red(disposition="implement")) and m._own_red(_red()))
+check("測試全過、閘沒跑成(escalate)、說不出為什麼紅、沒寫 allPass → 照等",
+      not any(m._own_red(r) for r in ({"allPass": True}, _red(disposition="escalate"), {"allPass": False}, {})))
+_keep = m._gh_json, m._ci_checks_for, m._expected_checks, m.time.sleep
+_now, _slept = [[]], []
+try:
+    m._gh_json = lambda a: {"sha": "abc"}
+    m._expected_checks = lambda *a: ()
+    m._ci_checks_for = lambda repo, sha: list(_now[0])
+    m.time.sleep = lambda s: (_slept.append(s), _now.__setitem__(0, [{"name": "j", "state": "green", "detail": "", "url": ""}]))
+    def _look(state, wait):
+        _slept.clear(); _now[0] = [{"name": "j", "state": state, "detail": "d", "url": ""}]
+        return m._pr_ci("a/b", "feat/x", wait=wait)["verdict"], len(_slept)
+    check("不等 + 還在跑 → notAwaited,一秒都沒等", _look("pending", False) == ("notAwaited", 0))
+    check("不等 + 已經紅 → 照樣帶回去一起修", _look("red", False) == ("red", 0))
+    check("對照:要等 + 還在跑 → 真的有等,等到綠", _look("pending", True) == ("green", 1))
+finally:
+    m._gh_json, m._ci_checks_for, m._expected_checks, m.time.sleep = _keep
+rep = m._fold_ci(_red(), {"verdict": "notAwaited", "summary": "x"})
+check("notAwaited 不是退回的理由", [b["gate"] for b in rep["blockingReasons"]] == ["uiux"] and rep["allPass"] is False)
+rep = m._fold_ci({"allPass": True}, {"verdict": "notAwaited", "summary": "x"})
+check("沒紅卻沒等 → 當成沒有結果,照擋", rep["allPass"] is False and rep["prCi"]["verdict"] == "notRun")
+check("兩條測試路線都接上了", src.count("wait=not _own_red(rep)") == 2)
+
+
 # ── 6. PM 收到的指示要說得出四種狀態的差別 ───────────────────
 print("\n[6] PM 的裁決指示")
 
@@ -157,6 +186,7 @@ check("PM 被告知 prCi 不是選配", "prCi" in pm and "NOT optional" in pm)
 check("PM 被告知 red → NOGO", "verdict=red" in pm and "NOGO" in pm)
 # 2026-09-06 起 notRun 是第四態 BLOCKED(流水線驗不到),不再借用 HOLD(要人裁決)—— 見 pm_blocked_selftest.py
 check("PM 被告知 notRun → BLOCKED,既不是 NOGO 也不是 HOLD", "notRun" in pm and "**BLOCKED**, NOT NOGO and NOT HOLD" in pm)
+check("PM 被告知 notAwaited → NOGO,不能 GO", "`notAwaited`" in pm and "NEVER GO and NOT BLOCKED" in pm)
 check("『缺席不是綠』有寫進去", "Absent is not green" in pm)
 check("舊的『CI 只是輔助、不必理會』那句已經不在",
       "CI check-rollup / SonarQube is CONFIRMATORY but NOT required" not in pm)
