@@ -135,7 +135,20 @@ CASES = [tc("TC-ABC-001-2"), tc("TC-ABC-002-1", "檢查")]
 check("驗證方法不是測試的 → 不要求自動測試", lambda: world(lcov=LC % 1)["allPass"] is True)
 CASES = []
 check("改了產品程式卻沒有規格可對 → 不綠", lambda: g(world(lcov=LC % 1)) == {"featureTests"})
-check("新程式不在覆蓋率報告裡 → 說出來", lambda: world(lcov=OLD)["newCodeNotMeasured"] == [F])
+CASES = [tc("TC-ABC-001-2")]
+_d = DIFF
+def lost(path, *lines):
+    global DIFF
+    DIFF = "+++ b/%s\n@@ -0,0 +1,%d @@\n" % (path, len(lines)) + "".join("+%s\n" % x for x in lines)
+    return world(lcov=OLD)
+def red(path, *lines):
+    r = lost(path, *lines)
+    return g(r) == {"featureTests"} and r["newCodeNotMeasured"] == [path] and path in r["reason"]
+check("新的 Rust 函式不在報告裡 → 不綠,點名", lambda: red(F, "pub fn join(", "    a: [u8; 4],", ") -> bool {", "true }"))
+check("新的 Swift / Kotlin 不在報告裡 → 不綠", lambda: red("ios/Sources/Room.swift", "let a = 1") and red("android/Room.kt", "val a = 1"))
+check("Rust 只有宣告(trait 簽名、mod)→ 不擋", lambda: lost(F, "pub mod a;", "pub trait T {", "    fn join(&self, a: [u8; 4])", "        -> bool;", "}")["allPass"] is True)
+check("註解掉的函式、build.rs → 不擋", lambda: lost(F, "// fn a() { }")["allPass"] is True and lost("server/build.rs", "fn main() {", "}")["allPass"] is True)
+DIFF = _d
 DIFF = "+++ b/README.md\n@@ -1 +1,3 @@\n"
 check("只改文件 → 不要求", lambda: world()["allPass"] is True)
 m._base_profile = lambda repo, base: {}
