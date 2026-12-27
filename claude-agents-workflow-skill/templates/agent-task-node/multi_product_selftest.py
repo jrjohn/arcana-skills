@@ -149,6 +149,51 @@ check("新的 Swift / Kotlin 不在報告裡 → 不綠", lambda: red("ios/Sourc
 check("Rust 只有宣告(trait 簽名、mod)→ 不擋", lambda: lost(F, "pub mod a;", "pub trait T {", "    fn join(&self, a: [u8; 4])", "        -> bool;", "}")["allPass"] is True)
 check("註解掉的函式、build.rs → 不擋", lambda: lost(F, "// fn a() { }")["allPass"] is True and lost("server/build.rs", "fn main() {", "}")["allPass"] is True)
 DIFF = _d
+# 一個 repo 兩個服務:各自要過,不能互相掩護。
+TWO = json.loads(json.dumps(BASE))
+TWO["test"]["services"] = [{"compose": "services/keys/test.yml", "service": "test", "protected": ["services/keys/deny.toml"]}]
+m._base_profile = lambda repo, base: json.loads(json.dumps(TWO))
+def two(server=(GREEN, 0, "LF:100\nLH:90\n"), keys=(GREEN, 0, "LF:100\nLH:90\n"), diff="", cases=()):
+    """server / keys = (輸出, 退出碼, 覆蓋率報告)。"""
+    global DIFF, CASES
+    DIFF, CASES = diff, list(cases)
+    world(); base_fake = m.subprocess.run
+    def fake(cmd, **k):
+        c = " ".join(cmd); who = keys if ("services/keys" in c or "-run-1" in c) else server
+        if cmd[0] == "docker" and " run " in c:
+            calls.append((list(cmd), k)); return R(who[1], who[0])
+        if cmd[0] == "docker" and cmd[1] == "cp":
+            if who[2] is None: return R(1)
+            open(cmd[-1], "w").write(who[2]); return R(0)
+        return base_fake(cmd, **k)
+    calls.clear(); m.subprocess.run = fake
+    return m.test_flow({"repo": IM, "base": "main", "_piid": "ABC-1"})
+BADT = "test result: FAILED. 6 passed; 1 failed;"
+r = two()
+check("兩個服務都過 → 綠,測試數加總 24", r["allPass"] is True and r["passed"] == 24)
+check("兩個服務都有編譯、都有收乾淨", lambda: all(sum(1 for c, _ in calls if x in c and f in " ".join(c)) for f in ("svc-abc-1 ", "svc-abc-1-1 ") for x in ("build", "down")))
+check("兩個服務的考卷都換回主線", lambda: {"server/test.yml", "services/keys/test.yml", "services/keys/deny.toml"} <= set(next(c for c, _ in calls if "checkout" in c)))
+check("第二個服務測試失敗 → 不綠,點名", lambda: g(two(keys=(BADT, 101, "LF:100\nLH:90\n"))) == {"tests"} and "services/keys" in two(keys=(BADT, 101, "LF:1\nLH:1\n"))["reason"])
+check("第一個服務測試失敗、第二個過 → 不綠", lambda: g(two(server=(BADT, 101, "LF:100\nLH:90\n"))) == {"tests"})
+check("第二個服務沒有覆蓋率 → 不綠(不拿第一個的來抵)", lambda: g(two(keys=(GREEN, 0, None))) == {"coverage"} and two(keys=(GREEN, 0, None))["coverage"] is None)
+check("第二個服務覆蓋率 50、第一個 99 → 不綠", lambda: g(two(server=(GREEN, 0, "LF:100\nLH:99\n"), keys=(GREEN, 0, "LF:100\nLH:50\n"))) == {"coverage"})
+KD = "+++ b/services/keys/src/main.rs\n@@ -0,0 +1,2 @@\n+fn a() {\n+}\n"
+MAIN = "SF:/app/src/main.rs\nDA:1,%d\nDA:2,%d\nLF:100\nLH:90\n"
+check("新程式有測到 → 綠", lambda: two(keys=(GREEN, 0, MAIN % (1, 1)), diff=KD, cases=[tc("TC-ABC-001-2")])["allPass"] is True)
+r = two(server=(GREEN, 0, MAIN % (1, 1)), keys=(GREEN, 0, MAIN % (0, 0)), diff=KD, cases=[tc("TC-ABC-001-2")])
+check("同名檔:別的服務測到不算數 → 不綠", g(r) == {"featureTests"} and r["newCodeCoverage"] == 0.0)
+r = two(server=(GREEN, 0, MAIN % (1, 1)), diff=KD, cases=[tc("TC-ABC-001-2")])
+check("同名檔:自己的報告裡沒有 → 不綠,點名", g(r) == {"featureTests"} and r["newCodeNotMeasured"] == ["services/keys/src/main.rs"])
+r = two(diff=KD.replace("keys", "ghost"), cases=[tc("TC-ABC-001-2")])
+check("沒宣告的服務裡有新程式 → 不綠", g(r) == {"featureTests"} and r["newCodeNotMeasured"] == ["services/ghost/src/main.rs"])
+def decl(extra, service=True):
+    x = json.loads(json.dumps(BASE)); x["test"]["services"] = extra
+    if not service: del x["test"]["service"]
+    return m._service_decl(x)
+check("第二個服務寫壞、同資料夾 → 整份不算", lambda: decl([{"compose": "services/a/t.yml"}]) is None and decl([{"compose": "server/b.yml", "service": "t"}]) is None and decl(["x"]) is None)
+check("只有清單、沒有 service → 整份不算;空清單 → 照舊", lambda: decl([{"compose": "services/a/t.yml", "service": "t"}], False) is None and len(decl([])["units"]) == 1)
+CASES = [tc("TC-ABC-001-2")]
+m._base_profile = lambda repo, base: json.loads(json.dumps(BASE))
 DIFF = "+++ b/README.md\n@@ -1 +1,3 @@\n"
 check("只改文件 → 不要求", lambda: world()["allPass"] is True)
 m._base_profile = lambda repo, base: {}
