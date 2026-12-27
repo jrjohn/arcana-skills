@@ -20,6 +20,8 @@ import importlib.util, json, os, sys, subprocess
 D = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, D)
 os.environ.setdefault("STUB", "")
+import tempfile
+os.environ["CONSOLE_DIR"] = tempfile.mkdtemp()      # 指標檔寫到暫存處;預設的 /console 只有容器裡才有
 os.environ.pop("UIUX_AUDIT_MODE", None)          # 測的就是預設值 = backlog
 spec = importlib.util.spec_from_file_location("atn_server", os.path.join(D, "server.py"))
 m = importlib.util.module_from_spec(spec)

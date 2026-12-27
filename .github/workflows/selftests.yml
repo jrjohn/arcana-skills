@@ -27,41 +27,20 @@ jobs:
         with:
           python-version: '3.12'
 
-      # preflight:註冊表未登記 / onboarding / 連不上 / 身分不符 → 擋;
-      # 一切正常 → 放行;品質線只能更嚴。九格,全離線。
-      - name: preflight.selftest.py
-        run: python3 preflight.selftest.py
-
-      # 「這次 run 屬於哪個專案」答得出來嗎,答不出來時會說嗎。
-      # 最要緊的是模稜兩可那兩格:反查命中多筆時要說「不知道」,不是挑第一個。
-      - name: project-resolve.selftest.py
-        run: python3 project-resolve.selftest.py
-
-      # 失控告警(2026-09-14 週末燒掉 ~11M 輸出 token):持續高用量寄一封、
-      # 修復放棄每個 job 寄一封、壞結果不能弄壞任務回應。
-      - name: runaway_guard_selftest.py
-        run: python3 runaway_guard_selftest.py
-
-      # 產品記憶的預先注入真的會注入東西(2026-12-21:舊寫法帶 crs-sqlite 沒有的 --json,
-      # 從上線起一次都沒注入過)。D 組要真的記憶庫,這裡明說沒跑;容器內設 LIVE=1 才跑。
-      - name: project_memory_recall_selftest.py
-        run: python3 project_memory_recall_selftest.py
-
-      # 合併由 server 自己做(2026-12-22 #1104:AI 的 token 唯讀,全部過關卻合不進去)。
-      # AI 說可以不代表就合:草稿、衝突、換過 commit、缺檢查、紅燈都要擋。GitHub 全是假的。
-      - name: server_merge_selftest.py
-        run: python3 server_merge_selftest.py
-      - name: multi_product_selftest.py
-        run: python3 multi_product_selftest.py
-
-      - name: review_artifacts_selftest.py
-        run: python3 review_artifacts_selftest.py
-
-      - name: employees_selftest.py
-        run: python3 employees_selftest.py
-
-      - name: process_books_selftest.py
-        run: python3 process_books_selftest.py
+      # 全部都跑,不逐支列名(2026-12-27)。以前一支一支列:寫了 50 支只有 9 支會自動跑,
+      # 兩支紅了很久沒有人知道。新加的自檢放進資料夾就會被跑到。
+      # 要跳過得寫在這裡並說理由;找到的支數太少也算紅(資料夾搬走時不能變成「0 支全過」)。
+      - name: 全部自檢
+        run: |
+          skip='workspace-contract.selftest.py'   # 要 arcana-ai-bpm 的 workspace-git.sh,下一步另外驗
+          ls ./*selftest.py | sed 's|^./||' | grep -vxF "$skip" > /tmp/list
+          n=$(wc -l < /tmp/list); echo "共 $n 支"
+          [ "$n" -ge 50 ] || { echo "::error::只找到 $n 支,應該至少 50 支"; exit 1; }
+          mkdir -p /tmp/out
+          xargs -P 4 -I{} sh -c 'timeout 300 python3 {} > /tmp/out/{}.log 2>&1 || echo {} >> /tmp/red' < /tmp/list
+          [ ! -s /tmp/red ] && { echo "全部通過"; exit 0; }
+          while read -r f; do echo "::error::$f 沒有過"; grep -E '✗|Error' "/tmp/out/$f.log" | head -20; tail -5 "/tmp/out/$f.log"; done < /tmp/red
+          exit 1
 
       # 佈局契約需要 arcana-ai-bpm 的 workspace-git.sh 才跑得起來 ——
       # 它在那邊的 pipeline 裡跑(兩份實作都在)。這裡只確認它**會誠實地說自己沒跑**,

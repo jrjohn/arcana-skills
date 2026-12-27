@@ -1442,7 +1442,7 @@ def loop_drive(payload, fetch=None, run=None):
 
 
 def _loop_drive_once(payload, fetch, run):
-    repo = str(payload.get("repo") or os.environ.get("LOOP_REPO") or "jrjohn/arcana-ai-bpm")
+    repo = str(_pv(payload, "repo") or os.environ.get("LOOP_REPO") or "jrjohn/arcana-ai-bpm")
     start = str(payload.get("dryRun") or _pv(payload, "dryRun") or "").strip().lower() != "true"
     fetch = fetch or (lambda: subprocess.run(
         ["gh", "api", "-H", "Accept: application/vnd.github.raw",
@@ -2171,7 +2171,7 @@ def prompt_root_cause(p):
 
 def prompt_retro_meeting(p):
     """一輪結束後,一位主持人替出勤的員工各寫最多一條教訓。"""
-    facts = {k: p.get(k) for k in ("outcome", "handoffs", "test", "attempts", "pmReview", "fixPlan")}
+    facts = {k: _pv(p, k, None) for k in ("outcome", "handoffs", "test", "attempts", "pmReview", "fixPlan")}
     facts["consultations"] = consultations_of(p.get("_piid"))
     logbook = p.get("logbook")
     if logbook:
@@ -4257,7 +4257,7 @@ _LOGBOOK_RULE = (
 
 def _books_of(payload):
     """payload 裡的兩本:(process_notes, case_file);沒有的是 None。"""
-    for box in (payload, payload.get("data"), payload.get("design")):
+    for box in (payload, payload.get("data"), _pv(payload, "design", None)):
         if isinstance(box, dict) and ("process_notes" in box or "case_file" in box):
             return box.get("process_notes"), box.get("case_file")
     return None, None
