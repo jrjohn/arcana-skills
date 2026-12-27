@@ -160,11 +160,11 @@ When the Jenkins UI is behind an SSO proxy (Authelia), drive it from the host on
 `localhost` (the container binds `127.0.0.1:8080`), which bypasses the proxy:
 
 ```bash
-J=http://localhost:8080/jenkins           # personal Jenkins login: admin/admin
+J=http://localhost:8080/jenkins           # JENKINS_ADMIN_PASSWORD: from your secret store
 CJ=$(mktemp)
-CRUMB=$(curl -s -c "$CJ" -u admin:admin "$J/crumbIssuer/api/json" \
+CRUMB=$(curl -s -c "$CJ" -u "admin:$JENKINS_ADMIN_PASSWORD" "$J/crumbIssuer/api/json" \
         | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["crumbRequestField"]+": "+d["crumb"])')
-curl -X POST -b "$CJ" -u admin:admin -H "$CRUMB" \
+curl -X POST -b "$CJ" -u "admin:$JENKINS_ADMIN_PASSWORD" -H "$CRUMB" \
      "$J/job/<mb-job>/job/<PR-N>/build"    # 201 = queued
 # build logs on disk: /var/jenkins_home/jobs/<job>/branches/<branch>/builds/<n>/log
 ```
