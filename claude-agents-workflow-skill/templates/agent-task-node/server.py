@@ -731,15 +731,25 @@ def _is_home(repo):
 def _service_decl(profile):
     """`test.service`:沒有網頁畫面的產品怎麼測。沒宣告回 None。
 
-    {"compose": 檔, "service": 名稱, "lcov": 容器內路徑, "protected": [PR 不准改的測試定義]}"""
-    d = ((profile or {}).get("test") or {}).get("service")
-    if not isinstance(d, dict) or not (str(d.get("compose") or "").strip() and str(d.get("service") or "").strip()):
-        return None
-    compose = str(d["compose"]).strip()
-    return {"compose": compose, "service": str(d["service"]).strip(),
-            "lcov": str(d.get("lcov") or "/app/coverage/lcov.info").strip(),
-            "lcovAll": str(d.get("lcovAll") or "").strip(),          # 一個檔都沒跳過的報告:新程式用這份量
-            "protected": sorted({compose, *[str(x).strip() for x in d.get("protected") or [] if str(x).strip()]})}
+    {"compose": 檔, "service": 名稱, "lcov": 容器內路徑, "protected": [PR 不准改的測試定義]}
+    一個 repo 有好幾個服務時,其餘的寫在 `test.services`(同樣形狀的清單),每一個放自己的資料夾、自己要過。"""
+    t = (profile or {}).get("test") or {}
+    more = t.get("services") or []
+    units = []
+    for d in [t.get("service"), *(more if isinstance(more, list) else [more])]:
+        if d is None and not units and not more:
+            return None
+        if not isinstance(d, dict) or not (str(d.get("compose") or "").strip() and str(d.get("service") or "").strip()):
+            return None                                              # 有一個寫壞就整份不算:少測一個服務會長得像全綠
+        compose = str(d["compose"]).strip()
+        units.append({"compose": compose, "service": str(d["service"]).strip(),
+                      "lcov": str(d.get("lcov") or "/app/coverage/lcov.info").strip(),
+                      "lcovAll": str(d.get("lcovAll") or "").strip(),   # 一個檔都沒跳過的報告:新程式用這份量
+                      "protected": [compose, *[str(x).strip() for x in d.get("protected") or [] if str(x).strip()]]})
+    dirs = [os.path.dirname(u["compose"]) for u in units]
+    if len(units) > 1 and (len(set(dirs)) < len(dirs) or "" in dirs):
+        return None                                                  # 靠資料夾分辨覆蓋率是誰的;分不出來就不算
+    return {**units[0], "units": units, "protected": sorted({x for u in units for x in u["protected"]})}
 
 
 def _expected_checks(repo, base="main"):
@@ -6803,9 +6813,10 @@ def implement_flow(payload):
         full_prompt = (
             instruction
             + (("\n\n## 這個產品怎麼測(以這一段為準)\n這不是 AI-BPM,沒有 `dashboard/`,不要跑 npm。交付前跑:\n"
-                "`docker compose -p impl -f %s run --build --rm %s`\n要全過、覆蓋率要達標。這些檔由平台固定用主線版本,不要改:%s。\n"
+                "%s\n要全過、覆蓋率要達標。這些檔由平台固定用主線版本,不要改:%s。\n"
                 "架構規則寫在 repo 的 AGENTS.md。\n")
-               % (_svc["compose"], _svc["service"], "、".join(_svc["protected"])) if _svc else "")
+               % ("\n".join("`docker compose -p impl -f %s run --build --rm %s`" % (u["compose"], u["service"])
+                            for u in _svc["units"]), "、".join(_svc["protected"])) if _svc else "")
             + "\n\n## 目標\n在目前工作目錄（已 clone 的 repo）實作此功能，嚴格遵守 repo 既有架構慣例"
               "（你載入的 developer skill 已含 Clean Arch / MVVM / arch-qube 規範），並**寫對應單元測試**。\n"
               "## 交付前自我驗證（重要）\n交付前**必須**讓受影響的子專案在本地編譯通過：進到該子專案（例如 `dashboard/`）跑 "
@@ -9552,10 +9563,11 @@ def _needs_measuring(diff, files):
     return [p for p in files if real(p)]
 
 
-def _new_code_coverage(lcov, added):
+def _new_code_coverage(lcov, added, exact=False):
     """新增的行有多少被測到 → (百分比或 None, 覆蓋率報告裡找不到的檔)。
 
-    看整體覆蓋率擋不住「新功能一行都沒測」:舊程式的高分會把它蓋過去。"""
+    看整體覆蓋率擋不住「新功能一行都沒測」:舊程式的高分會把它蓋過去。
+    exact:報告裡已經是 repo 路徑,只認一模一樣的 —— 兩個服務都有 src/main.rs 時,不能拿別人的來抵。"""
     hits, cur = {}, None
     try:
         with open(lcov, encoding="utf-8", errors="replace") as f:
@@ -9572,7 +9584,7 @@ def _new_code_coverage(lcov, added):
     for path, lines in added.items():
         # 報告裡是容器內的路徑(/app/crates/…),repo 裡是 server/crates/…:從最長的尾巴開始比。
         parts = path.split("/")
-        d = next((h for k in range(len(parts) - 1) for sf, h in hits.items()
+        d = next((h for k in range(1 if exact else len(parts) - 1) for sf, h in hits.items()
                   if sf.endswith("/" + "/".join(parts[k:]))), None)
         if d is None:
             missing.append(path)
@@ -9630,6 +9642,19 @@ def _lcov_percent(path):
     return round(100.0 * lh / lf, 1) if lf else None
 
 
+def _append_lcov(src, dst, root, folder):
+    """把一個服務的報告接到總報告後面。folder 有給時,容器裡的 `root/…` 改成 repo 裡的 `/folder/…`。"""
+    try:
+        with open(src, encoding="utf-8", errors="replace") as f, open(dst, "a", encoding="utf-8") as g:
+            for ln in f:
+                if folder and ln.startswith("SF:" + root + "/"):
+                    ln = "SF:/" + folder + ln[3 + len(root):]
+                g.write(ln)
+            g.write("\n")
+    except OSError:
+        pass                                                       # 沒有報告 → 那些檔會列為「沒量到」
+
+
 def _service_bar(payload, repo, base):
     """及格線與要檢查的目錄:只看 base 與專案名冊,不看 PR 自己那一份 —— 否則 PR 能替自己降門檻。
     寫回 payload["_profile"],後面的架構檢查讀的就是這一份。"""
@@ -9666,7 +9691,9 @@ def _service_test_flow(payload, repo, branch, base, svc):
     proj, cname = "svc-" + piid, "svc-%s-run" % piid
     tmp = tempfile.mkdtemp(prefix="svc-test-")
     wd = os.path.join(tmp, "repo")
-    compose = ["docker", "compose", "-p", proj, "-f", svc["compose"]]
+    units = [{**u, "proj": proj if not i else "%s-%d" % (proj, i), "cname": cname if not i else "%s-%d" % (cname, i),
+              "dir": os.path.dirname(u["compose"])} for i, u in enumerate(svc["units"])]
+    many = len(units) > 1
     want = 80.0
 
     def run(cmd, timeout, **k):
@@ -9689,37 +9716,49 @@ def _service_test_flow(payload, repo, branch, base, svc):
             return stop("換不回主線的測試定義:" + _redact_secrets((f.stderr or "")[-300:]), "protected")
         if run(["docker", "info"], 60, env=env).returncode != 0:
             return stop("隔離用的 docker 沒有回應", "isolatedDocker")
-        run(["docker", "rm", "-f", cname], 120, env=env)
-        b = run(compose + ["build", svc["service"]], 2400, cwd=wd, env=env)
-        out = (b.stdout or "") + (b.stderr or "")
-        code, stage = b.returncode, "build"
-        if code == 0:
-            r = run(compose + ["run", "-T", "--name", cname, svc["service"]], 3600, cwd=wd, env=env)
-            out, code, stage = (r.stdout or "") + (r.stderr or ""), r.returncode, "test"
-        ok, bad, fails, passed_cases = _parse_test_output(out)
-        lcov = os.path.join(tmp, "lcov.info")
-        run(["docker", "cp", "%s:%s" % (cname, svc["lcov"]), lcov], 300, env=env)
-        cov = _lcov_percent(lcov)
-        lcov_new = lcov
-        if svc["lcovAll"]:                                         # 宣告了就要拿得到;拿不到 = 新程式全部沒量到
-            lcov_new = os.path.join(tmp, "lcov-all.info")
-            run(["docker", "cp", "%s:%s" % (cname, svc["lcovAll"]), lcov_new], 300, env=env)
-        new_cov, unmeasured = _new_code_coverage(lcov_new, added)
-        unmeasured = _needs_measuring(d.stdout, unmeasured)
         prof = _service_bar(payload, repo, base)
         want = float(prof["qualityBar"].get("coverage", 80))
-        why = []
-        if code != 0:
-            # 137 = 被強制停掉。2026-12-26 第一次實跑就是這樣,而結尾只有無關的警告,讀起來像程式寫錯。
-            killed = "(被強制停掉,多半是記憶體不夠,不是測試判錯)" if code == 137 else ""
-            why.append(("tests", "%s 失敗(exit %s)%s:%s" % ("編譯" if stage == "build" else "測試", code, killed,
-                                                           _redact_secrets(out[-1500:]))))
-        elif not ok:
-            why.append(("tests", "測試跑完但一個都沒數到 —— 沒跑不等於通過"))
-        if stage == "test" and cov is None:
-            why.append(("coverage", "沒有覆蓋率報告(%s)" % svc["lcov"]))
-        elif cov is not None and cov < want:
-            why.append(("coverage", "覆蓋率 %.1f%% 低於 %.0f%%" % (cov, want)))
+        why, ok, bad, fails, passed_cases, covs = [], 0, 0, [], set(), []
+        lcov_new = os.path.join(tmp, "lcov-new.info")
+        # 每個服務各自要過:測試、覆蓋率都不拿別人的高分來抵。
+        for u in units:
+            who = "%s:" % u["dir"] if many else ""
+            compose = ["docker", "compose", "-p", u["proj"], "-f", u["compose"]]
+            run(["docker", "rm", "-f", u["cname"]], 120, env=env)
+            b = run(compose + ["build", u["service"]], 2400, cwd=wd, env=env)
+            out = (b.stdout or "") + (b.stderr or "")
+            code, stage = b.returncode, "build"
+            if code == 0:
+                r = run(compose + ["run", "-T", "--name", u["cname"], u["service"]], 3600, cwd=wd, env=env)
+                out, code, stage = (r.stdout or "") + (r.stderr or ""), r.returncode, "test"
+            u_ok, u_bad, u_fails, u_cases = _parse_test_output(out)
+            ok, bad, fails = ok + u_ok, bad + u_bad, fails + u_fails
+            passed_cases |= set(u_cases)
+            lcov = os.path.join(tmp, "lcov.info")
+            for old in (lcov, lcov + ".all"):
+                if os.path.exists(old):
+                    os.unlink(old)                                 # 上一個服務的報告不能被當成這一個的
+            run(["docker", "cp", "%s:%s" % (u["cname"], u["lcov"]), lcov], 300, env=env)
+            cov = _lcov_percent(lcov)
+            covs.append(cov)
+            if u["lcovAll"]:                                       # 宣告了就要拿得到;拿不到 = 新程式全部沒量到
+                run(["docker", "cp", "%s:%s" % (u["cname"], u["lcovAll"]), lcov + ".all"], 300, env=env)
+            _append_lcov(lcov + ".all" if u["lcovAll"] else lcov, lcov_new,
+                         os.path.dirname(os.path.dirname(u["lcov"])), u["dir"] if many else None)
+            if code != 0:
+                # 137 = 被強制停掉。2026-12-26 第一次實跑就是這樣,而結尾只有無關的警告,讀起來像程式寫錯。
+                killed = "(被強制停掉,多半是記憶體不夠,不是測試判錯)" if code == 137 else ""
+                why.append(("tests", "%s%s失敗(exit %s)%s:%s" % (who, "編譯" if stage == "build" else "測試", code, killed,
+                                                               _redact_secrets(out[-1500:]))))
+            elif not u_ok:
+                why.append(("tests", "%s測試跑完但一個都沒數到 —— 沒跑不等於通過" % who))
+            if stage == "test" and cov is None:
+                why.append(("coverage", "%s沒有覆蓋率報告(%s)" % (who, u["lcov"])))
+            elif cov is not None and cov < want:
+                why.append(("coverage", "%s覆蓋率 %.1f%% 低於 %.0f%%" % (who, cov, want)))
+        cov = None if None in covs else min(covs)
+        new_cov, unmeasured = _new_code_coverage(lcov_new, added, exact=many)
+        unmeasured = _needs_measuring(d.stdout, unmeasured)
         try:
             aq = _arch_qube(payload, wd)
         except Exception as e:                                   # noqa: BLE001
@@ -9740,8 +9779,8 @@ def _service_test_flow(payload, repo, branch, base, svc):
     except Exception as e:                                       # noqa: BLE001
         rep = stop("測試沒跑完:" + _redact_secrets(str(e))[:400], "serviceTest")
     finally:
-        for cmd in (["docker", "rm", "-f", cname],
-                    ["docker", "compose", "-p", proj, "down", "--remove-orphans"]):
+        for cmd in [c for u in units for c in (["docker", "rm", "-f", u["cname"]],
+                                               ["docker", "compose", "-p", u["proj"], "down", "--remove-orphans"])]:
             try:
                 subprocess.run(cmd, capture_output=True, timeout=300, env=env)
             except Exception as e:                               # noqa: BLE001
