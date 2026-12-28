@@ -3997,7 +3997,12 @@ def _invoke_claude_once(prompt, schema, payload, wall, cwd=None):
             # verification; everything else the standard TIMEOUT.
             import threading as _th
             _wall = wall
-            _killer = _th.Timer(_wall, proc.kill)
+            _hit_limit = _th.Event()
+
+            def _stop_at_limit():
+                _hit_limit.set()
+                proc.kill()
+            _killer = _th.Timer(_wall, _stop_at_limit)
             _killer.daemon = True
             _killer.start()
             try:
@@ -4018,6 +4023,8 @@ def _invoke_claude_once(prompt, schema, payload, wall, cwd=None):
             err = proc.stderr.read()[:500] if proc.stderr else ""
             if _rate_limited(None, err):
                 raise RateLimitError(f"claude rate-limited (exit {proc.returncode}): {err}")
+            if _hit_limit.is_set():
+                raise RuntimeError("撞到時限 %d 秒,工作階段被停掉(不是程式寫錯)" % _wall)
             raise RuntimeError(f"claude exit {proc.returncode}: {err}")
         env = {}
         for line in collected:
@@ -6753,6 +6760,7 @@ def implement_flow(payload):
     # below crashed with an unbound `tmp` the moment a real checkout existed — implement failed
     # three times and the run was aborted, for a variable that was never assigned.
     tmp = None
+    start = ""
     if not workdir:
         tmp = tempfile.mkdtemp(prefix="implement-%s-" % slug)
         workdir = os.path.join(tmp, "repo")
@@ -6780,6 +6788,10 @@ def implement_flow(payload):
                            capture_output=True, text=True, timeout=120)
             subprocess.run(["git", "-C", workdir, "clean", "-fd"],
                            capture_output=True, text=True, timeout=120)
+
+        # 開工的起點。寫到一半被停時,靠它看出寫了什麼(不用 FETCH_HEAD:agent 自己 fetch 就會變)。
+        start = subprocess.run(["git", "-C", workdir, "rev-parse", "HEAD"],
+                               capture_output=True, text=True, timeout=60).stdout.strip()
 
         # --- Phase A.9: 自檢的**基準** —— 在 Claude 動手之前先量一次 ------------
         #
@@ -7185,14 +7197,88 @@ def implement_flow(payload):
                 "filesChanged": files_changed, "pushed": True, "buildStatus": build_status, "selftestStatus": selftest_status,
                 "supersededPrs": superseded}
     except subprocess.TimeoutExpired:
-        return {"error": "implement timed out"}
+        return _with_rescue({"error": "implement timed out(撞到時限)"}, workdir, payload, repo, base, slug, start)
     except RateLimitError:
         raise  # propagate so do_POST returns 429 → worker trips the rate-limit breaker
     except Exception as e:
-        return {"error": "implement failed: %s" % e}
+        return _with_rescue({"error": "implement failed: %s" % e}, workdir, payload, repo, base, slug, start)
     finally:
         if tmp:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _with_rescue(result, workdir, payload, repo, base, slug, start):
+    """失敗的結果照樣是失敗;只多記一筆「寫到一半的東西存在哪」。救不成不會蓋掉原本的錯誤。"""
+    try:
+        result["rescued"] = _rescue_unfinished(workdir, payload, repo, base, slug, start, result["error"])
+    except Exception as e:                                    # noqa: BLE001
+        result["rescued"] = {"saved": False, "reason": "存不起來:%s" % str(e)[-300:]}
+    print("[agent-task-node] implement 沒做完,保住寫好的部分:%s"
+          % json.dumps(result["rescued"], ensure_ascii=False), flush=True)
+    return result
+
+
+def _rescue_unfinished(workdir, payload, repo, base, slug, start, why):
+    """implement 中途失敗時,把工作目錄裡的改動推到另一條分支,開**草稿** PR。
+
+    2026-12-28(arcana-im #17):寫了 55 分鐘、59 個檔、106 個測試案例,撞到時限被停。流程只回
+    「claude exit -9」,程式留在工作目錄,下一輪一開工就 `reset --hard` 清掉。
+
+    這不是交件,三個地方要守住:
+      · 分支是 `wip/…`,不是 `feat/<slug>` —— 不會蓋掉上一次真的交出去的東西。
+      · PR 是草稿,標題寫「未完成、未驗證」—— 一綠就合的流程不碰草稿。
+      · 回傳值**不放 PR 網址**。Test、PM、合併都用 `_PR_URL_RE` 從這份結果裡找網址,
+        放了就會把半成品拿去測、拿去合。只給編號與分支名。
+    """
+    def _git(*args):
+        return subprocess.run(["git", "-C", workdir, *args], capture_output=True, text=True, timeout=120)
+    if not start:
+        return {"saved": False, "reason": "還沒開始寫(工作目錄沒準備好)"}
+    st = _git("status", "--porcelain")
+    ahead = _git("rev-list", "--count", "%s..HEAD" % start)
+    if st.returncode != 0:
+        return {"saved": False, "reason": "讀不到 git 狀態:%s" % st.stderr[-200:]}
+    if not st.stdout.strip() and (ahead.stdout.strip() or "0") == "0":
+        return {"saved": False, "reason": "還沒有寫任何東西"}
+    gone = _refuse_if_instance_gone(payload, "保存 %s 寫到一半的東西" % slug)
+    if gone:
+        return {"saved": False, "reason": gone["error"]}
+    try:                                                      # 規格也一起存;產生不出來不擋
+        write_specs(workdir, slug, payload)
+        _write_test_cases(workdir, slug)
+    except Exception as e:                                    # noqa: BLE001
+        print("[agent-task-node] rescue: 規格沒寫進去:%s" % str(e)[-200:], flush=True)
+    piid = str(payload.get("_piid") or "direct")
+    wip = "wip/%s-%s-%s-%s" % (slug, piid[:8], time.strftime("%m%d%H%M"), os.urandom(3).hex())
+    co = _git("checkout", "-b", wip)
+    if co.returncode != 0:
+        return {"saved": False, "reason": "開不了分支:%s" % co.stderr[-200:]}
+    _git("add", "-A")
+    if _git("diff", "--cached", "--quiet").returncode != 0:
+        cm = _git("-c", "user.email=agent@arcana.boo", "-c", "user.name=AI-BPM Implementer",
+                  "commit", "-m", "wip: %s(未完成、未驗證)" % slug)
+        if cm.returncode != 0:
+            return {"saved": False, "reason": "提交失敗:%s" % (cm.stderr or cm.stdout)[-200:]}
+    out = {"saved": True, "wipBranch": wip, "commit": _git("rev-parse", "HEAD").stdout.strip(),
+           "files": len([x for x in _git("diff", "--name-only", "%s..HEAD" % start).stdout.splitlines() if x])}
+    ps = _git("push", "origin", wip)                          # 不 force:這條分支只有這一次用
+    if ps.returncode != 0:
+        out.update(saved=False, reason="推不上去,只剩工作目錄裡那份:%s" % (ps.stderr or ps.stdout)[-200:])
+        return out
+    pr = subprocess.run(
+        ["gh", "pr", "create", "-R", repo, "--base", base, "--head", wip, "--draft",
+         "--title", "[未完成、未驗證] %s" % slug,
+         "--body", "**這不是交件,不可以合併。** 寫程式的那一關中途停掉,這裡是停掉當下的樣子:"
+                   "可能編譯不過,測試沒有跑完,也沒有經過測試關與 PM。\n\n"
+                   "- 停掉的原因:%s\n- 流程實例:%s\n\n"
+                   "接手的人:確認內容後另外開正式的 PR;用不到就關掉。" % (why[:300], piid)],
+        capture_output=True, text=True, timeout=120, cwd=workdir, env=dict(os.environ))
+    m = _PR_URL_RE.search(pr.stdout or "")
+    if pr.returncode == 0 and m:
+        out["draftPr"] = int(m.group(0).rsplit("/", 1)[1])
+    else:
+        out["draftPrError"] = _PR_URL_RE.sub("(網址)", (pr.stderr or pr.stdout or ""))[-200:]
+    return out
 
 
 _PR_URL_RE = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
