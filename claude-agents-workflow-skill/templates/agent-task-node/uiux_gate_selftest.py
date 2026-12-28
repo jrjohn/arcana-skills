@@ -180,6 +180,12 @@ got = subprocess.run(["git", "-C", os.path.join(T, "ws2"), "show", "HEAD:docs/sp
 check("有畫面的單子:補好的追蹤欄沒有被蓋掉", "追蹤欄補好了" in got and not r.get("error"), (r, got[-200:]))
 r = trace_round("沒有補")
 check("壞例子要紅:規格對照沒過就不開 PR,而且說出哪裡不對", "不開 PR" in str(r.get("error")) and "追蹤欄對不上" in str(r.get("error")), r)
+real_wall = m._wall_run
+def slow(argv, **k):
+    if "spec-trace.py" in " ".join(argv): raise subprocess.TimeoutExpired(argv, 120)
+    return real_wall(argv, **k)
+m._wall_run = slow; r = trace_round("追蹤欄補好了 "); m._wall_run = real_wall
+check("壞例子要紅:規格對照逾時要說出來,不可以整關當掉", "不開 PR" in str(r.get("error")) and "逾時" in str(r.get("error")), r)
 G("rm", "-rq", "scripts", cwd=T + "/s1"); G("commit", "-qm", "no trace", cwd=T + "/s1"); G("push", "-q", "origin", "main", cwd=T + "/s1")
 G("clone", "-q", hub, os.path.join(T, "s2")); open(os.path.join(T, "s2/.gitignore"), "w").write("*.png\n")
 G("add", "-A", cwd=T + "/s2"); G("commit", "-qm", "ig", cwd=T + "/s2"); G("push", "-q", "origin", "main", cwd=T + "/s2")

@@ -5332,7 +5332,11 @@ def _write_test_cases(workdir, slug):
     if not os.path.isfile(os.path.join(workdir, "scripts", "spec-trace.py")) \
             or not os.path.isfile(os.path.join(workdir, "docs", "specs", slug, "SRS.md")):
         return []
-    r = _wall_run(["python3", os.path.join(workdir, "scripts", "spec-trace.py"), "--write", slug], cwd=workdir, timeout=120)
+    try:
+        r = _wall_run(["python3", os.path.join(workdir, "scripts", "spec-trace.py"), "--write", slug], cwd=workdir, timeout=120)
+    except subprocess.TimeoutExpired:                 # 不讓整關當掉;沒補好的話,交件前的 --check 會擋下來
+        print("[agent-task-node] test-cases %s: 補表逾時(120 秒)" % slug, flush=True)
+        return []
     print("[agent-task-node] test-cases %s: %s" % (slug, _redact_secrets((r.stdout or r.stderr or "")[-300:]).strip()), flush=True)
     rel = os.path.join("docs", "specs", slug, "TEST-CASES.md")
     return [rel] if os.path.isfile(os.path.join(workdir, rel)) else []
@@ -5343,7 +5347,10 @@ def _spec_trace_check(workdir, slug):
     script = os.path.join(workdir, "scripts", "spec-trace.py")
     if not os.path.isfile(script) or not os.path.isfile(os.path.join(workdir, "docs", "specs", slug, "SRS.md")):
         return ""
-    r = _wall_run(["python3", script, "--check", slug], cwd=workdir, timeout=120)
+    try:
+        r = _wall_run(["python3", script, "--check", slug], cwd=workdir, timeout=120)
+    except subprocess.TimeoutExpired:
+        return "規格對照逾時(120 秒),沒有檢查成"
     if r.returncode == 0:
         return ""
     return _redact_secrets((r.stdout or r.stderr or "").strip()[-1500:]) or "spec-trace.py 結束碼 %s,沒有說原因" % r.returncode
