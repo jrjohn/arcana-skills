@@ -5332,10 +5332,28 @@ def _write_test_cases(workdir, slug):
     if not os.path.isfile(os.path.join(workdir, "scripts", "spec-trace.py")) \
             or not os.path.isfile(os.path.join(workdir, "docs", "specs", slug, "SRS.md")):
         return []
-    r = _wall_run(["python3", os.path.join(workdir, "scripts", "spec-trace.py"), "--write", slug], cwd=workdir, timeout=120)
+    try:
+        r = _wall_run(["python3", os.path.join(workdir, "scripts", "spec-trace.py"), "--write", slug], cwd=workdir, timeout=120)
+    except subprocess.TimeoutExpired:                 # 不讓整關當掉;沒補好的話,交件前的 --check 會擋下來
+        print("[agent-task-node] test-cases %s: 補表逾時(120 秒)" % slug, flush=True)
+        return []
     print("[agent-task-node] test-cases %s: %s" % (slug, _redact_secrets((r.stdout or r.stderr or "")[-300:]).strip()), flush=True)
     rel = os.path.join("docs", "specs", slug, "TEST-CASES.md")
     return [rel] if os.path.isfile(os.path.join(workdir, rel)) else []
+
+
+def _spec_trace_check(workdir, slug):
+    """交件前跑一次 CI 也會跑的規格對照。回傳哪裡不對;空字串 = 過了,或這個產品沒有這支腳本。"""
+    script = os.path.join(workdir, "scripts", "spec-trace.py")
+    if not os.path.isfile(script) or not os.path.isfile(os.path.join(workdir, "docs", "specs", slug, "SRS.md")):
+        return ""
+    try:
+        r = _wall_run(["python3", script, "--check", slug], cwd=workdir, timeout=120)
+    except subprocess.TimeoutExpired:
+        return "規格對照逾時(120 秒),沒有檢查成"
+    if r.returncode == 0:
+        return ""
+    return _redact_secrets((r.stdout or r.stderr or "").strip()[-1500:]) or "spec-trace.py 結束碼 %s,沒有說原因" % r.returncode
 
 
 def _tc_brief(payload, how):
@@ -7087,8 +7105,10 @@ def implement_flow(payload):
         print("[agent-task-node] selftest-gate: %s" % selftest_status)
 
         spec_files = write_specs(workdir, slug, payload) + write_review_artifacts(workdir, slug, payload)
-        spec_files += _write_test_cases(workdir, slug)
         ui_files, ui_why = _place_uiux(workdir, slug, payload)   # 再放一次:寫程式時被改掉的換回來
+        # 一定排在最後:上一行會整份重寫 SRS.md,先補的追蹤欄會被蓋掉(2026-12-29 arcana-im #28,CI 因此紅)。
+        spec_files += _write_test_cases(workdir, slug)
+        trace_why = _spec_trace_check(workdir, slug)
         if spec_files:
             # 同一個名字,同一個錯。這行比上面那行更早存在,只是排在後面 ——
             # 前面先炸,它就永遠沒機會執行,於是這顆地雷躺著沒被踩到。
@@ -7122,6 +7142,9 @@ def implement_flow(payload):
             else:
                 return {"error": "commit failed: %s" % (cm.stderr or cm.stdout)[-500:]}
         lost = [x for x in ui_files if _git("cat-file", "-e", "HEAD:" + x).returncode != 0]
+        if trace_why:                                            # CI 第一步也是它;在這裡先知道,不必排隊等 CI
+            return _with_rescue({"error": "規格對照沒過,不開 PR:" + trace_why, "pushed": False},
+                                workdir, payload, repo, base, slug, start)
         if ui_why or lost:                                       # 例:.gitignore 擋掉圖片
             return _with_rescue({"error": "PR 裡少了畫面文件:" + (ui_why or "、".join(lost)), "pushed": False},
                                 workdir, payload, repo, base, slug, start)
@@ -9715,10 +9738,21 @@ def _added_lines(diff):
     return out
 
 
-def _needs_measuring(diff, files):
+def _java_only_signatures(src):
+    """整個 Java 檔只有介面與方法名字,一行可以執行的都沒有。看不出來就回 False(= 要量)。"""
+    t = re.sub(r'"(?:\\.|[^"\\\n])*"', '""', src)                 # 字串裡的符號不算
+    t = re.sub(r"/\*.*?\*/|//[^\n]*", "", t, flags=re.S)
+    if "=" in t or "->" in t or not re.search(r"\binterface\s+\w", t):   # 常數、lambda 會產生程式
+        return False
+    # 每一個 { 都只能是介面自己的開頭;方法內容、class、enum、record 都要量。
+    return all(re.search(r"(?<!@)\binterface\s+\w[^;{}]*$", t[:m.start()]) for m in re.finditer(r"\{", t))
+
+
+def _needs_measuring(diff, files, root=None):
     """覆蓋率報告裡找不到的檔 → 其中真的有程式要量的。
 
     Rust 只有宣告的檔(mod、struct、trait 的簽名)本來就不會出現在報告裡;有函式內容卻不在 = 沒人量它。
+    Java 的介面也一樣(2026-12-29 arcana-im #28 被誤判);要看整個檔,只看改動分不出是不是在方法裡面。
     別的語言分不出來,一律當成要量。"""
     text, cur = {}, None
     for ln in (diff or "").splitlines():
@@ -9730,6 +9764,13 @@ def _needs_measuring(diff, files):
     def real(p):
         if p.endswith("/build.rs"):                                # 編譯時才跑,工具量不到
             return False
+        if p.endswith(".java") and root:
+            try:
+                with open(os.path.join(root, p), encoding="utf-8") as f:
+                    if _java_only_signatures(f.read()):
+                        return False
+            except (OSError, ValueError):
+                pass                                               # 讀不到 = 不知道 → 當成要量
         t = re.sub(r"//[^\n]*", "", text.get(p, ""))
         return bool(re.search(r"\bfn\s+\w+[^;{]*\{", re.sub(r"\[[^\[\]]*\]", "", t)) if p.endswith(".rs") else t.strip())
     return [p for p in files if real(p)]
@@ -9953,7 +9994,7 @@ def _service_test_flow(payload, repo, branch, base, svc):
                 why.append(("coverage", "%s覆蓋率 %.1f%% 低於 %.0f%%" % (who, cov, want)))
         cov = None if None in covs else min(covs)
         new_cov, unmeasured = _new_code_coverage(lcov_new, added, exact=many)
-        unmeasured = _needs_measuring(d.stdout, unmeasured)
+        unmeasured = _needs_measuring(d.stdout, unmeasured, wd)
         try:
             aq = _arch_qube(payload, wd)
         except Exception as e:                                   # noqa: BLE001
