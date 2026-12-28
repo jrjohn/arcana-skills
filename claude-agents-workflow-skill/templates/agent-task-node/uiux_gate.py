@@ -11,6 +11,7 @@ import subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCREEN_ID = re.compile(r"SCR-[A-Z][A-Z0-9]*-\d{3}(-[a-z0-9]+)*")
+CASE_ID = re.compile(r"[a-z][a-z0-9-]{1,39}")
 ELEMENT_ID = re.compile(r"[a-z][a-z0-9_]{1,59}")
 DEVICES = ("phone", "tablet", "desktop")
 # 作業系統或第三方提供、我們畫不了也改不了的畫面。固定名單:自己 App 的畫面不可以用這個名義躲過檢查。
@@ -27,6 +28,7 @@ SCHEMA = {
             "id": {"type": "string", "pattern": "^%s$" % SCREEN_ID.pattern}, "name": _TEXT, "description": _TEXT,
             "requirements": {"type": "array", "items": {"type": "string"}},
             "entry": {"type": "string", "description": "不是從別的畫面點過來的才寫:從哪裡進來(例:點通知)。第一個畫面不用寫"},
+            "terminal": {"type": "string", "description": "這個畫面本來就走不出去才寫:為什麼(例:強制更新,只能去商店)"},
             "elements": {"type": "array", "items": {"type": "object", "required": ["id", "type", "spec"], "properties": {
                 "id": _TEXT, "type": _TEXT, "spec": _TEXT, "requirement": {"type": "string"}}}},
             "buttons": {"type": "array", "items": {
@@ -34,7 +36,12 @@ SCHEMA = {
                     "id": {"type": "string", "pattern": "^%s$" % ELEMENT_ID.pattern}, "text": _TEXT, "type": _TEXT,
                     "to": {"type": "string", "description": "去哪個畫面 ID,或 system:<名稱>;留在同一個畫面就空字串"},
                     "effect": {"type": "string", "description": "to 是空字串時必填:畫面上會變成怎樣"},
-                    "condition": {"type": "string"}}}}}}},
+                    "condition": {"type": "string"},
+                    "outcomes": {"type": "array", "description": "同一顆按鈕的其他結果:失敗、逾時、沒權限…", "items": {
+                        "type": "object", "required": ["case", "to", "shows"], "properties": {
+                            "case": {"type": "string", "pattern": "^%s$" % CASE_ID.pattern, "description": "情況的代號,例:code-expired"},
+                            "to": {"type": "string", "description": "同 to:去哪個畫面;留在同一個畫面就空字串"},
+                            "shows": {"type": "string", "minLength": 1, "description": "按了之後畫面上一定看得到的文字(逐字)"}}}}}}}}}},
 }
 
 
@@ -55,6 +62,8 @@ def brief(slug):
 - `device`:phone / tablet / desktop。
 - 每個畫面都要列,ID 像 `SCR-AUTH-001-login`(空的、出錯的、載入中的樣子,如果是獨立畫面也要列)。
 - `elements`:畫面上的元件與規格。`buttons`:**每一顆**按得動的東西(按鈕、連結、分頁、開關),寫清楚去哪個畫面;留在同一個畫面的,`to` 給空字串、`effect` 寫會變成怎樣。
+- 按了不一定成功的按鈕(送出、下一步、儲存…),`to` 與 `effect` 寫成功的結果;**每一種失敗各寫一筆 `outcomes`**:`case` 是代號、`to` 去哪裡、`shows` 是按了之後畫面上的那句話。需求寫到幾種錯誤就要有幾筆。
+- 每個畫面都要有離開的路:至少一顆按鈕去別的畫面。真的是終點的,在 `terminal` 寫原因。
 - 每個畫面都要從第一個畫面一路點得到。從通知或外部連結進來的,在 `entry` 寫從哪裡來。
 - 作業系統提供的畫面,`to` 寫 `system:<名稱>`,只准用這幾個:%s。自己 App 的畫面不可以寫成系統畫面。
 
@@ -62,11 +71,25 @@ def brief(slug):
 - 一個檔就能打開:CSS 與 JS 都寫在裡面,**不載入任何外部網址**,不連 API,用假資料。介面文字用繁體中文。
 - 每個畫面一個容器,標 `data-screen="<畫面 ID>"`,同一時間只看得到一個。
 - 網址加 `#<畫面 ID>` 就直接打開那個畫面。
-- 每顆按鈕標 `data-id="<按鈕 ID>"`,文字與清單相同。清單外不可以有按得動的東西。
+- 網址加 `?case=<代號>`(例:`index.html?case=code-expired#SCR-AUTH-002-code`)打開時,按那顆按鈕就出現那一種結果,而且要看得到 `shows` 的文字。按之前不可以先出現。
+- 每顆按鈕標 `data-id="<按鈕 ID>"`,文字與清單相同。清單外不可以有按得動的東西:`addEventListener`、`cursor:pointer`、包在別顆按鈕裡面的連結都算。用一個事件代收全部點擊的話,掛在 `document` 或 `data-screen` 那一層。
+- 按了之後才冒出來的按鈕也算。它不在這個畫面的清單裡,就把那個樣子做成獨立的畫面。
+- 不用 iframe 與 shadow DOM:檢查看不進去。
 - 按鈕的條件預設成立:一打開畫面就按得動,按了就到清單寫的地方。必填欄位先填好假資料。
 - 系統畫面用一個假的代替,標 `data-system="<名稱>"`,點了才出現。
 - 只寫這一個檔,不要改其他檔案,不要 commit。
 """ % ("、".join("`%s`(%s)" % kv for kv in SYSTEM_SCREENS.items()), slug))
+
+
+def _targets(screen):
+    """這個畫面的按鈕去得了的所有地方,失敗的結果也算。"""
+    return [str(x.get("to") or "") for b in screen["buttons"] for x in [b, *(b.get("outcomes") or [])]]
+
+
+def outcome_shots(spec):
+    """每一種其他結果各一張截圖的名字。"""
+    return ["%s--%s--%s" % (s["id"], b["id"], o["case"])
+            for s in spec["screens"] for b in s["buttons"] for o in b.get("outcomes") or []]
 
 
 def doc_problems(spec):
@@ -107,6 +130,19 @@ def doc_problems(spec):
                 out.append("%s:要去的畫面 %s 不在清單裡" % (at, to))
             elif not to and not str(b.get("effect") or "").strip():
                 out.append("%s:沒有寫按了會怎樣" % at)
+            more = b.get("outcomes") or []
+            if not isinstance(more, list) or not all(isinstance(o, dict) for o in more):
+                out.append("%s:outcomes 格式不對" % at)
+                b["outcomes"] = more = []
+            names = [str(o.get("case") or "") for o in more]
+            for o in more:
+                case, there = str(o.get("case") or ""), str(o.get("to") or "")
+                if not CASE_ID.fullmatch(case) or names.count(case) > 1:
+                    out.append("%s:情況代號「%s」格式不對或重複" % (at, case[:40]))
+                if not str(o.get("shows") or "").strip():
+                    out.append("%s:情況 %s 沒有寫畫面上會看到什麼" % (at, case))
+                if there and there not in ids and there[7:] not in (SYSTEM_SCREENS if there.startswith("system:") else ()):
+                    out.append("%s:情況 %s 要去的畫面 %s 不在清單裡" % (at, case, there))
     if out:
         return sorted(set(out), key=out.index)
     todo = [screens[0]["id"]] + [s["id"] for s in screens if str(s.get("entry") or "").strip()]
@@ -115,8 +151,10 @@ def doc_problems(spec):
         cur = todo.pop()
         if cur not in seen:
             seen.add(cur)
-            todo += [b["to"] for b in by_id[cur]["buttons"] if b.get("to") in by_id]
-    return ["%s:沒有任何按鈕走得到這個畫面" % i for i in ids if i not in seen]
+            todo += [t for t in _targets(by_id[cur]) if t in by_id]
+    return ["%s:沒有任何按鈕走得到這個畫面" % i for i in ids if i not in seen] + [
+        "%s:走不出去,沒有任何按鈕去別的畫面。真的是終點,就在 terminal 寫原因" % s["id"] for s in screens
+        if len(ids) > 1 and not any(t in ids and t != s["id"] for t in _targets(s)) and not str(s.get("terminal") or "").strip()]
 
 
 def click_through(spec, html, image=None):
@@ -124,8 +162,9 @@ def click_through(spec, html, image=None):
     with open(os.path.join(HERE, "uiux_click.js"), encoding="utf-8") as f:
         js = f.read()
     want = {"html": html, "device": spec["device"], "screens": [
-        {"id": s["id"], "buttons": [{"id": b["id"], "text": b["text"].strip(), "to": b.get("to") or ""}
-                                    for b in s["buttons"]]} for s in spec["screens"]]}
+        {"id": s["id"], "buttons": [{"id": b["id"], "text": b["text"].strip(), "to": b.get("to") or "",
+                                     "outcomes": [{"case": o["case"], "to": o.get("to") or "", "shows": o["shows"].strip()}
+                                                  for o in b.get("outcomes") or []]} for b in s["buttons"]]} for s in spec["screens"]]}
     try:
         r = subprocess.run(
             ["docker", "run", "--rm", "-i", "--network", "none", "--read-only", "--tmpfs", "/tmp:exec", "--cap-drop", "ALL",
@@ -139,8 +178,8 @@ def click_through(spec, html, image=None):
     if not isinstance(got, dict):
         return ["瀏覽器沒跑成,不能當作檢查過:%s" % (r.stderr or "")[-300:]], {}
     shots = {k: base64.b64decode(v) for k, v in got["shots"].items()}
-    lost = [s["id"] for s in spec["screens"] if not shots.get(s["id"], b"").startswith(b"\x89PNG")]
-    return got["problems"] + ["%s:沒有截圖" % i for i in lost if not any(p.startswith(i + ":") for p in got["problems"])], shots
+    lost = [i for i in [s["id"] for s in spec["screens"]] + outcome_shots(spec) if not shots.get(i, b"").startswith(b"\x89PNG")]
+    return got["problems"] + ["%s:沒有截圖" % i for i in lost if not any(p.startswith(i.split("--")[0]) for p in got["problems"])], shots
 
 
 # ── 收好的一份:文件、prototype、截圖放在一起,寫程式那一關從這裡拿 ─────────────────────────────
@@ -166,7 +205,8 @@ def load(store):
 
 
 def expected_files(spec):
-    return ["UIUX.md", "prototype/index.html"] + ["images/%s/%s.png" % (spec["device"], s["id"]) for s in spec["screens"]]
+    return ["UIUX.md", "prototype/index.html"] + [
+        "images/%s/%s.png" % (spec["device"], i) for i in [s["id"] for s in spec["screens"]] + outcome_shots(spec)]
 
 
 def place(store, spec, base):
@@ -191,6 +231,10 @@ def _row(*cells):
     return "| %s |" % " | ".join(re.sub(r"\s+", " ", str(c or "-")).replace("|", "\\|").strip() or "-" for c in cells)
 
 
+def _where(to, effect):
+    return "系統畫面:%s" % SYSTEM_SCREENS[to[7:]] if (to or "").startswith("system:") else to or "(留在這裡)%s" % effect
+
+
 def screens_markdown(spec):
     """每個畫面一節:元件表、Button Navigation、UI 原型參考。UIUX.md 與 SDD.md 用同一份。"""
     out = []
@@ -198,25 +242,34 @@ def screens_markdown(spec):
         out += ["### %s: %s" % (s["id"], s["name"]), "", "| 屬性 | 內容 |", "|-----|------|", _row("**畫面 ID**", s["id"]),
                 _row("**畫面名稱**", s["name"]), _row("**對應需求**", ", ".join(s.get("requirements") or []))]
         out += [_row("**從哪裡進來**", s["entry"])] if s.get("entry") else []
+        out += [_row("**為什麼走不出去**", s["terminal"])] if s.get("terminal") else []
         out += ["", "**功能說明**:%s" % s["description"], "", "**UI 元件規格**:", "",
                 "| 元件 ID | 元件類型 | 規格 | 對應需求 |", "|---------|---------|------|----------|"]
         out += [_row(e.get("id"), e.get("type"), e.get("spec"), e.get("requirement")) for e in s["elements"]]
         out += ["", "**Button Navigation**:", "", "| Element ID | Element Text | Type | Target Screen | Condition |",
                 "|------------|--------------|------|---------------|-----------|"]
         for b in s["buttons"]:
-            to = b.get("to") or ""
-            to = "系統畫面:%s" % SYSTEM_SCREENS[to[7:]] if to.startswith("system:") else to or "(留在這裡)%s" % b.get("effect")
-            out.append(_row(b["id"], b["text"], b.get("type"), to, b.get("condition")))
+            out.append(_row(b["id"], b["text"], b.get("type"), _where(b.get("to"), b.get("effect")), b.get("condition")))
+        others = [(b, o) for b in s["buttons"] for o in b.get("outcomes") or []]
+        if others:
+            out += ["", "**其他結果**:", "", "| Element ID | 情況 | Target Screen | 畫面上看到 | 截圖 |", "|---|---|---|---|---|"]
+            out += [_row(b["id"], o["case"], _where(o.get("to"), ""), o["shows"], "![%s](images/%s/%s--%s--%s.png)" % (
+                o["case"], spec["device"], s["id"], b["id"], o["case"])) for b, o in others]
         out += ["", "**UI 原型參考**:", "", "![%s](images/%s/%s.png)" % (s["id"], spec["device"], s["id"]), ""]
     return "\n".join(out)
 
 
 # ── 測試關:做出來的 App 跟文件比 ──────────────────────────────────────────────────────
 
+def _flat(text):
+    return re.sub(r"\s+", "", text)
+
+
 def walk_problems(spec, walk, run_id, commit):
     """`walk` 是 UI 測試**一邊點一邊寫**的紀錄,跟文件比。[] = 每個畫面、每顆按鈕都真的走過而且去對地方。
 
     {"runId", "commit", "events": [{"at": 毫秒, "screen": 在哪, "button": 按了什麼, "arrived": 到了哪}]}
+    走的是其他結果(`outcomes`)時,那一筆多寫 "case" 與按了之後畫面上的 "text"。
     第一次打開 App 是 {"at", "launch": true, "arrived": 畫面}。執行編號由測試關每次現給;照抄文件的清單沒有
     編號、沒有時間、也沒有前後接得起來的路。"""
     if not isinstance(walk, dict) or not isinstance(walk.get("events"), list) or not walk["events"]:
@@ -233,7 +286,8 @@ def walk_problems(spec, walk, run_id, commit):
         if not e.get("launch"):
             if e.get("screen") != here:
                 return ["第 %d 筆說在 %s 按按鈕,但上一步人在 %s:接不起來" % (n, e.get("screen"), here)]
-            went.setdefault((here, str(e.get("button") or "")), set()).add(to)
+            went.setdefault((here, str(e.get("button") or ""), str(e.get("case") or "")), {}).setdefault(to, []).append(
+                str(e.get("text") or ""))
         seen.add(to)
         # 系統畫面關掉後回到原本的畫面。
         here = here if to.startswith("system:") else to
@@ -241,7 +295,16 @@ def walk_problems(spec, walk, run_id, commit):
         if s["id"] not in seen:
             out.append("%s:文件有這個畫面,App 裡沒有走到" % s["id"])
         for b in s["buttons"]:
-            want, got = b.get("to") or s["id"], went.get((s["id"], b["id"]))
+            for o in b.get("outcomes") or []:
+                there, texts = o.get("to") or s["id"], went.get((s["id"], b["id"], o["case"]))
+                at = "%s 的按鈕 %s,情況 %s" % (s["id"], b["id"], o["case"])
+                if not texts:
+                    out.append("%s:App 裡沒有走過" % at)
+                elif there not in texts:
+                    out.append("%s:文件說去 %s,App 去了 %s" % (at, there, "、".join(sorted(texts))))
+                elif not any(_flat(o["shows"]) in _flat(t) for t in texts[there]):
+                    out.append("%s:App 的畫面上沒有「%s」" % (at, o["shows"]))
+            want, got = b.get("to") or s["id"], went.get((s["id"], b["id"], ""))
             if not got:
                 out.append("%s 的按鈕 %s「%s」:App 裡沒有按過" % (s["id"], b["id"], b["text"]))
             elif want not in got:

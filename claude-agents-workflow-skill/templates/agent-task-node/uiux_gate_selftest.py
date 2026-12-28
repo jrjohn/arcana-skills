@@ -44,7 +44,18 @@ red("按鈕沒寫去哪、也沒寫會怎樣", g.doc_problems(doc(lambda d: d["s
 red("去一個不存在的畫面", g.doc_problems(doc(lambda d: d["screens"][0]["buttons"][0].update(to="SCR-NO-001"))), "不在清單裡")
 red("自己 App 的畫面標成系統畫面", g.doc_problems(doc(lambda d: d["screens"][0]["buttons"][0].update(to="system:chat-list"))), "不在系統畫面名單裡")
 red("走不到的畫面", g.doc_problems(doc(lambda d: d["screens"][0]["buttons"][0].update(to="", effect="變色"))), "沒有任何按鈕走得到")
-check("從通知進來的畫面,寫了 entry 就可以", g.doc_problems(doc(lambda d: (d["screens"][0]["buttons"][0].update(to="", effect="變色"), d["screens"][1].update(entry="點通知")))) == [])
+check("從通知進來的畫面,寫了 entry 就可以", g.doc_problems(doc(lambda d: (d["screens"][0]["buttons"][0].update(to="", effect="變色"), d["screens"][1].update(entry="點通知"), d["screens"][0].update(terminal="只能等通知")))) == [])
+red("走不出去的畫面", g.doc_problems(doc(lambda d: d["screens"][1]["buttons"][0].update(to="", effect="變色"))), B + ":走不出去")
+check("真的是終點,寫了原因就可以", g.doc_problems(doc(lambda d: (d["screens"][1]["buttons"][0].update(to="", effect="變色"), d["screens"][1].update(terminal="強制更新")))) == [])
+check("只有失敗時才回得去,也算走得出去", g.doc_problems(doc(lambda d: d["screens"][1]["buttons"][0].update(to="", effect="變色", outcomes=[{"case": "expired", "to": A, "shows": "請重新登入"}]))) == [])
+def two(d): d["screens"][0]["buttons"][0]["outcomes"] = [{"case": "wrong-user", "to": "", "shows": "找不到這個工號"}, {"case": "locked", "to": B, "shows": "王小明:早安"}]; return d
+TWO = doc(two)
+check("一顆按鈕寫好幾種結果,可以", g.doc_problems(TWO) == [], g.doc_problems(TWO))
+def bad2(**k): return g.doc_problems(doc(lambda d: two(d)["screens"][0]["buttons"][0]["outcomes"][0].update(k)))
+red("失敗的結果沒寫看到什麼", bad2(shows=" "), "沒有寫畫面上會看到什麼")
+red("兩種情況同一個代號", bad2(case="locked"), "重複")
+red("失敗時去不存在的畫面", bad2(to="SCR-NO-001"), "不在清單裡")
+check("失敗的結果寫進文件,也各有一張截圖", all(x in g.screens_markdown(TWO) for x in ("wrong-user", "找不到這個工號")) and "images/phone/%s--btn_login--wrong-user.png" % A in g.expected_files(TWO))
 sch = json.loads(g.with_screens('{"type":"object","properties":{"layout":{"type":"string"}},"required":["layout"]}'))
 check("畫面清單是必填,原本的欄位還在", {"screens", "device", "layout"} <= set(sch["required"]) and "layout" in sch["properties"])
 
@@ -63,6 +74,13 @@ red("別的 commit 的紀錄", W(lambda w: w.update(commit="c0")), "不是這個
 red("做出來少一顆按鈕", W(lambda w: w["events"].pop(1)), "App 裡沒有按過")
 red("按鈕去錯地方", W(lambda w: w["events"].__setitem__(4, ev(5, B, "btn_logout", B))), "App 去了")
 red("前後接不起來", W(lambda w: w["events"].pop(3)), "接不起來")
+
+W2 = lambda f: g.walk_problems(TWO, (lambda w: (f(w), w)[1])(copy.deepcopy(WALK)), "r1", "c1")
+def fails(w, text="找不到 這個工號", to=A): w["events"][1:1] = [dict(ev(1.1, A, "btn_login", to), case="wrong-user", text=text)]; w["events"] += [dict(ev(6, A, "btn_login", B), case="locked", text="王小明:早安")]
+check("成功和每種失敗都走過 → 過", W2(fails) == [], W2(fails))
+red("失敗的路沒走過", W2(lambda w: None), "情況 wrong-user:App 裡沒有走過")
+red("失敗時畫面說的不是文件寫的那句", W2(lambda w: fails(w, "發生錯誤")), "畫面上沒有「找不到這個工號」")
+red("只走過失敗、沒走過成功", W2(lambda w: (fails(w), w["events"][4].update(case="locked", text="王小明:早安"))), "沒有按過")
 
 print("\n════ 流程:缺一樣就補一次,還缺就停 ════")
 WS, PI = os.path.join(T, "ws"), {"_piid": "iid-ui", "_node": "uiux", "prompt": "設計", "data": {"slug": "feat-x"}}
@@ -130,6 +148,8 @@ if subprocess.run(["docker", "image", "inspect", "aaf-test-runner:local"], captu
     print("  notRun: 沒有 docker 或 aaf-test-runner:local,這一段沒有驗")
 else:
     from concurrent.futures import ThreadPoolExecutor
+    HTML2 = HTML.replace("onclick=\"go('%s')\">登入" % B, "onclick=\"signin()\">登入").replace("<h1>登入", "<p id='m'></p><h1>登入").replace(
+        "function go(i)", "function signin(){var c=new URLSearchParams(location.search).get('case');if(c==='wrong-user')m.textContent='找不到這個工號';else go('%s')} function go(i)" % B)
     cases = {
         "好的": (DOC, HTML, ""),
         "文件有、prototype 少一個畫面": (DOC, HTML.replace('data-screen="%s"' % B, 'data-x="1"'), "prototype 打不開"),
@@ -140,12 +160,25 @@ else:
         "清單外的按鈕": (DOC, HTML.replace("<p>王", "<button>刪除</button><p>王"), "文件沒有寫它去哪裡"),
         "系統畫面沒有出現": (DOC, HTML.replace(".className='on'", ".className=''"), "沒有出現系統畫面"),
         "按鈕文字不一樣": (DOC, HTML.replace(">登出<", ">離開<"), "prototype 寫的是"),
+        "用程式掛點擊的 div": (DOC, HTML.replace("<p>王", "<div id='zz'>王大明</div><p>王").replace("show()</script>", "show();document.getElementById('zz').addEventListener('click',function(){})</script>"), "「王大明」,文件沒有寫"),
+        "手指游標的 div": (DOC, HTML.replace("<p>王", "<div style='cursor:pointer'>李大華</div><p>王"), "「李大華」,文件沒有寫"),
+        "包在別顆按鈕裡的連結": (DOC, HTML.replace("<p>王", "<p>王").replace('<button data-id="btn_logout" onclick="go(\'%s\')">登出</button>' % A, '<div data-id="btn_logout" onclick="go(\'%s\')">登出 <a href="#x">條款</a></div>' % A), "「條款」,文件沒有寫"),
+        "按了才冒出來的按鈕": (DOC, HTML.replace("onclick=\"pw.type='text'\"", "onclick=\"pw.type='text';hid.hidden=false\"").replace("<h1>登入", "<button id='hid' hidden>忘記密碼</button><h1>登入"), "「忘記密碼」,文件沒有寫"),
+        "看不進去的 iframe": (DOC, HTML.replace("<p>王", "<iframe srcdoc='x'></iframe><p>王"), "看不到,不能當作檢查過"),
+        "整個畫面代收點擊,可以": (DOC, HTML.replace("show()</script>", "show();document.addEventListener('click',function(){});document.querySelector('[data-screen]').addEventListener('click',function(){})</script>"), ""),
+        "多種結果都對": (TWO, HTML2, ""),
+        "失敗時沒有訊息": (TWO, HTML2.replace("m.textContent='找不到這個工號'", "m.textContent=''"), "情況 wrong-user:點了看不到"),
+        "失敗時跑去成功的畫面": (TWO, HTML2.replace("if(c==='wrong-user')", "if(c==='nope')"), "情況 wrong-user:文件說留在這裡"),
+        "還沒按就先顯示錯誤": (TWO, HTML2.replace("<p id='m'></p>", "<p id='m'></p><p>找不到這個工號</p>"), "還沒按就看得到"),
         "程式出錯": (DOC, HTML.replace("show()</script>", "show();沒有這個()</script>"), "程式出錯")}
     with ThreadPoolExecutor(3) as pool:
         got = dict(zip(cases, pool.map(lambda c: g.click_through(c[0], c[1]), cases.values())))
     check("好的會過,每個畫面一張圖", got["好的"][0] == [] and set(got["好的"][1]) == {A, B}, got["好的"][0])
     if os.environ.get("KEEP_SHOT"): open(os.environ["KEEP_SHOT"], "wb").write(got["好的"][1][A])
-    for name, (_, _, word) in list(cases.items())[1:]: red(name, got[name][0], word)
+    check("失敗的結果也各截一張圖", got["多種結果都對"][0] == [] and set(g.outcome_shots(TWO)) <= set(got["多種結果都對"][1]), got["多種結果都對"][0])
+    for name, (_, _, word) in list(cases.items())[1:]:
+        if word: red(name, got[name][0], word)
+        else: check(name, got[name][0] == [], got[name][0])
 
 shutil.rmtree(T, ignore_errors=True)
-print("\n%d 過,%d 沒過" % (ok, fail)); sys.exit(1 if fail or ok < 34 else 0)
+print("\n%d 過,%d 沒過" % (ok, fail)); sys.exit(1 if fail or ok < 46 else 0)
