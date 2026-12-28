@@ -5451,6 +5451,21 @@ def run_claude_generic(payload):
 _UIUX_BUDGET, _UIUX_FIRST, _UIUX_CHECK = 1740, 1200, 240
 
 
+def _uiux_layout(payload):
+    """這個產品的排版設定。只讀已合併的那一份:PR 自己寫的例外不算。回傳 (設定, 問題);讀不到要說,不當成沒有設定。"""
+    repo, base = str(_pv(payload, "repo") or "").strip(), str(_pv(payload, "base", "main") or "main").strip()
+    if not repo:
+        return uiux_gate.layout_settings()
+    try:
+        r = subprocess.run(["gh", "api", f"repos/{repo}/contents/.arcana/project.json?ref={base}",
+                            "-H", "Accept: application/vnd.github.raw+json"], capture_output=True, text=True, timeout=25)
+        if r.returncode != 0:
+            return uiux_gate.layout_settings() if "HTTP 404" in r.stderr else (None, "讀不到專案的排版設定:" + r.stderr[-200:])
+        return uiux_gate.layout_settings(json.loads(r.stdout).get("uiuxLayout"))
+    except Exception as e:                                       # noqa: BLE001
+        return None, "讀不到專案的排版設定:" + str(e)[-200:]
+
+
 def _run_uiux(prompt, schema, payload):
     """UI/UX 關:文件、prototype、截圖三樣到齊而且對得上,才算完成。
 
@@ -5467,6 +5482,9 @@ def _run_uiux(prompt, schema, payload):
     workdir = _ensure_checkout(payload)
     if not workdir:
         return not_done("拿不到這個產品的程式碼")
+    layout, why = _uiux_layout(payload)
+    if why:
+        return not_done(why)
     # 要寫檔,所以這個節點也要寫檔權限(同 implement:牆內、拋棄式的 checkout)。
     rw, schema = dict(payload, skip_permissions=True), uiux_gate.with_screens(schema)
     prompt += uiux_gate.brief(slug)
@@ -5480,7 +5498,7 @@ def _run_uiux(prompt, schema, payload):
         html, why = _read_prototype(workdir, slug)
         problems, shots = uiux_gate.doc_problems(out) + ([why] if why else []), {}
         if not problems:
-            problems, shots = uiux_gate.click_through(out, html)
+            problems, shots, out["layoutChecked"] = uiux_gate.click_through(out, html, layout)
         if not problems:
             uiux_gate.save(store, {k: v for k, v in out.items() if not k.startswith("_")}, _redact_secrets(html), shots)
             print("[agent-task-node] uiux %s:%d 個畫面都打得開、按鈕都點過,截圖 %d 張"

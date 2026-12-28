@@ -4,7 +4,7 @@
 好例子要過、壞例子要紅。瀏覽器那一段真的開瀏覽器點(要 docker 與 aaf-test-runner:local);
 沒有就把跳過了什麼印出來。CI 沒有那個映像,所以改這兩個檔的人要在本機跑一次。
 """
-import copy, importlib.util, json, os, shutil, subprocess, sys, tempfile
+import copy, importlib.util, json, os, re, shutil, subprocess, sys, tempfile
 D = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, D)
 T = tempfile.mkdtemp(); os.environ.update(CONSOLE_DIR=os.path.join(T, "console"), GIT_CONFIG_GLOBAL="/dev/null")
 import uiux_gate as g
@@ -25,11 +25,11 @@ DOC = {"layout": "單欄", "hierarchy": "標題在上", "interactions": "點", "
                  btn("btn_show", "顯示密碼", effect="密碼變成看得到")]},
     {"id": B, "name": "聊天清單", "description": "看所有聊天", "elements": [{"id": "lst_chat", "type": "List", "spec": "一列一個聊天"}],
      "buttons": [btn("btn_logout", "登出", A)]}]}
-HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><style>[data-screen],[data-system]{display:none}.on{display:block}</style></head><body>
+HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><style>*{box-sizing:border-box}body{margin:0}[data-screen],[data-system]{display:none}.on{display:block}[data-screen].on{display:flex;flex-direction:column;height:100vh;overflow:hidden}button,input,[data-id]{min-height:44px;flex:none}</style></head><body>
 <div data-screen="%s"><h1>登入</h1><input id="pw" type="password" value="123"><button data-id="btn_login" onclick="go('%s')">登入</button>
 <button data-id="btn_apple" onclick="document.querySelector('[data-system]').className='on'">用 Apple 登入</button>
 <button data-id="btn_show" onclick="pw.type='text'">顯示密碼</button></div>
-<div data-screen="%s"><h1>聊天清單</h1><p>王小明:早安</p><button data-id="btn_logout" onclick="go('%s')">登出</button></div>
+<div data-screen="%s"><h1>聊天清單</h1><ul><li>王小明:早安</li></ul><button data-id="btn_logout" onclick="go('%s')">登出</button></div>
 <div data-system="apple-login">Apple 登入(假的)</div>
 <script>function go(i){location.hash=i} function show(){var i=location.hash.slice(1)||'%s';
 document.querySelectorAll('[data-screen]').forEach(function(e){e.className=e.dataset.screen===i?'on':''})} onhashchange=show;show()</script></body></html>""" % (A, B, B, A, A)
@@ -89,7 +89,7 @@ WS, PI = os.path.join(T, "ws"), {"_piid": "iid-ui", "_node": "uiux", "prompt": "
 STORE = m._uiux_store("iid-ui")
 m._ensure_checkout = lambda payload: WS
 CALLS, real_click = [], g.click_through
-def flow(*rounds, click=lambda s, h: ([], {x["id"]: b"\x89PNG" for x in s["screens"]})):
+def flow(*rounds, click=lambda s, h, y: ([], {x["id"]: b"\x89PNG" for x in s["screens"]}, {"center": 3})):
     shutil.rmtree(WS, ignore_errors=True); os.makedirs(WS); CALLS.clear()
     def fake(prompt, schema, payload, wall, cwd=None):
         d, html = rounds[min(len(CALLS), len(rounds) - 1)]; CALLS.append(prompt)
@@ -106,10 +106,26 @@ r = flow((DOC, None), (DOC, HTML))
 check("補一次就齊 → 完成,而且有告訴他缺什麼", r.get("screens") and len(CALLS) == 2 and "沒有交 prototype" in CALLS[1], r)
 r = flow(({"screens": []}, HTML))
 check("壞例子要紅:空的文件", r.get("ran") is False and "沒有畫面清單" in r["error"], r)
-r = flow((DOC, HTML), click=lambda s, h: (["瀏覽器沒跑成"], {}))
+r = flow((DOC, HTML), click=lambda s, h, y: (["瀏覽器沒跑成"], {}, {}))
 check("瀏覽器沒跑成 → 不算過", r.get("ran") is False, r)
 r = flow((DOC, HTML))
 check("一次就好 → 只叫一次", r.get("screens") and len(CALLS) == 1, r)
+
+real_run = subprocess.run
+def settings(code, out="", err=""):
+    m.subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, code, out, err)
+    try: return m._uiux_layout({"data": {"repo": "x/y"}})
+    finally: m.subprocess.run = real_run
+check("專案沒有設定檔 → 用共用的", settings(1, err="gh: Not Found (HTTP 404)")[0]["names"] == g.LAYOUT_NAMES)
+check("壞例子要紅:設定讀不到,不可以當成沒有設定", "讀不到" in settings(1, err="HTTP 500")[1])
+check("壞例子要紅:設定的名稱打錯", "不認得" in settings(0, '{"uiuxLayout":{"names":{"tabz":".t"}}}')[1])
+check("壞例子要紅:可以靠左卻沒寫原因", "為什麼" in settings(0, '{"uiuxLayout":{"left":{".x":""}}}')[1])
+check("專案的名稱蓋過共用的,其他不變", (lambda n: n["tab"] == ".t" and n["tabs"] == g.LAYOUT_NAMES["tabs"])(settings(0, '{"uiuxLayout":{"names":{"tab":".t"}}}')[0]["names"]))
+_l, m._uiux_layout = m._uiux_layout, lambda p: (None, "讀不到專案的排版設定:x")
+r = flow((DOC, HTML)); m._uiux_layout = _l
+check("壞例子要紅:設定讀不到就停,連設計都不叫", r.get("ran") is False and "讀不到" in r["error"] and not CALLS, r)
+check("規則每個用到的名稱,共用設定都有", {x for x in re.findall(r"\bN\.(\w+)", open(os.path.join(D, "uiux_layout.mjs")).read())} <= set(g.LAYOUT_NAMES) | {"root", "opened"})
+flow((DOC, HTML))
 
 print("\n════ 寫程式之前 ════")
 IMP = {"_piid": "iid-ui", "data": {"slug": "feat-x", "uiuxSpec": json.dumps(DOC)[:200], "sdd": json.dumps({"approach": "照規格"})}}
@@ -118,6 +134,7 @@ files, why = m._place_uiux(wd, "feat-x", IMP)
 check("UIUX.md、prototype、每個畫面一張截圖都放好了", not why and len(files) == 4 and all(os.path.isfile(os.path.join(wd, f)) for f in files), (files, why))
 sdd = open(os.path.join(wd, "docs/specs/feat-x/SDD.md")).read()
 check("SDD.md 有元件表、Button Navigation,並引用截圖", all(x in sdd for x in ("txt_user", "| btn_login | 登入 | Button | %s |" % B, "![%s](images/phone/%s.png)" % (A, A), "系統畫面:Apple 登入")), sdd[-900:])
+check("排版量了幾個寫在文件裡,沒量到的寫「沒有檢查」", all(x in open(os.path.join(wd, "docs/specs/feat-x/UIUX.md")).read() for x in ("一樣高 | 3 |", "清單對齊 | 沒有檢查")))
 check("UIUX.md 用完整的那一份,不是被截短的", "btn_logout" in open(os.path.join(wd, "docs/specs/feat-x/UIUX.md")).read())
 check("提示詞說要照它做、不照要寫原因", "UIUX.md" in m._uiux_brief("feat-x", files) and "為什麼" in m._uiux_brief("feat-x", files))
 check("沒有畫面的功能不受影響", m._place_uiux(wd, "feat-y", {"_piid": "iid-n", "data": {}}) == ([], "") and m._uiux_brief("feat-y", []) == "")
@@ -159,28 +176,74 @@ else:
         "按鈕去錯地方": (DOC, HTML.replace("onclick=\"go('%s')\">登入" % B, "onclick=\"go('%s')\">登入" % A), "點了卻在"),
         "按鈕被蓋住": (DOC, HTML.replace("<h1>登入", "<div style='position:fixed;inset:0;z-index:9'></div><h1>登入"), "點不到"),
         "執行時才載入外部網址": (DOC, HTML.replace("show()</script>", "show();new Image().src='ht'+'tps://cdn.example/x.png'</script>"), "載入外部網址"),
-        "清單外的按鈕": (DOC, HTML.replace("<p>王", "<button>刪除</button><p>王"), "文件沒有寫它去哪裡"),
+        "清單外的按鈕": (DOC, HTML.replace("<ul><li>王", "<button>刪除</button><ul><li>王"), "文件沒有寫它去哪裡"),
         "系統畫面沒有出現": (DOC, HTML.replace(".className='on'", ".className=''"), "沒有出現系統畫面"),
         "按鈕文字不一樣": (DOC, HTML.replace(">登出<", ">離開<"), "prototype 寫的是"),
-        "用程式掛點擊的 div": (DOC, HTML.replace("<p>王", "<div id='zz'>王大明</div><p>王").replace("show()</script>", "show();document.getElementById('zz').addEventListener('click',function(){})</script>"), "「王大明」,文件沒有寫"),
-        "手指游標的 div": (DOC, HTML.replace("<p>王", "<div style='cursor:pointer'>李大華</div><p>王"), "「李大華」,文件沒有寫"),
-        "包在別顆按鈕裡的連結": (DOC, HTML.replace("<p>王", "<p>王").replace('<button data-id="btn_logout" onclick="go(\'%s\')">登出</button>' % A, '<div data-id="btn_logout" onclick="go(\'%s\')">登出 <a href="#x">條款</a></div>' % A), "「條款」,文件沒有寫"),
+        "用程式掛點擊的 div": (DOC, HTML.replace("<ul><li>王", "<div id='zz'>王大明</div><ul><li>王").replace("show()</script>", "show();document.getElementById('zz').addEventListener('click',function(){})</script>"), "「王大明」,文件沒有寫"),
+        "手指游標的 div": (DOC, HTML.replace("<ul><li>王", "<div style='cursor:pointer'>李大華</div><ul><li>王"), "「李大華」,文件沒有寫"),
+        "包在別顆按鈕裡的連結": (DOC, HTML.replace("<ul><li>王", "<ul><li>王").replace('<button data-id="btn_logout" onclick="go(\'%s\')">登出</button>' % A, '<div data-id="btn_logout" onclick="go(\'%s\')">登出 <a href="#x">條款</a></div>' % A), "「條款」,文件沒有寫"),
         "按了才冒出來的按鈕": (DOC, HTML.replace("onclick=\"pw.type='text'\"", "onclick=\"pw.type='text';hid.hidden=false\"").replace("<h1>登入", "<button id='hid' hidden>忘記密碼</button><h1>登入"), "「忘記密碼」,文件沒有寫"),
-        "看不進去的 iframe": (DOC, HTML.replace("<p>王", "<iframe srcdoc='x'></iframe><p>王"), "看不到,不能當作檢查過"),
+        "看不進去的 iframe": (DOC, HTML.replace("<ul><li>王", "<iframe srcdoc='x'></iframe><ul><li>王"), "看不到,不能當作檢查過"),
         "整個畫面代收點擊,可以": (DOC, HTML.replace("show()</script>", "show();document.addEventListener('click',function(){});document.querySelector('[data-screen]').addEventListener('click',function(){})</script>"), ""),
         "多種結果都對": (TWO, HTML2, ""),
         "失敗時沒有訊息": (TWO, HTML2.replace("m.textContent='找不到這個工號'", "m.textContent=''"), "情況 wrong-user:點了看不到"),
         "失敗時跑去成功的畫面": (TWO, HTML2.replace("if(c==='wrong-user')", "if(c==='nope')"), "情況 wrong-user:文件說留在這裡"),
         "還沒按就先顯示錯誤": (TWO, HTML2.replace("<p id='m'></p>", "<p id='m'></p><p>找不到這個工號</p>"), "還沒按就看得到"),
         "程式出錯": (DOC, HTML.replace("show()</script>", "show();沒有這個()</script>"), "程式出錯")}
+    # 排版:同一個畫面放齊每一種東西,一次弄壞一個。
+    LAY = {**DOC, "screens": [{"id": A, "name": "表單", "description": "填單", "tab": "首頁",
+        "elements": [{"id": "lst", "type": "List", "spec": "清單"}, {"id": "dlg_ok", "type": "Dialog", "spec": "確認"}],
+        "buttons": [btn("btn_no", "取消", effect="清空"), btn("btn_yes", "送出", effect="已送出"), btn("btn_m1", "改名", effect="改名中"), btn("btn_m2", "刪掉", effect="已刪掉"),
+                    btn("btn_t1", "首頁", effect="重新整理"), btn("btn_t2", "我的", B)]},
+        {"id": B, "name": "確認", "description": "問一次", "elements": [], "buttons": [btn("btn_back", "不要", A), btn("btn_ok", "好的", A)]}]}
+    say = lambda t: "onclick=\"msg.textContent='%s'\"" % t
+    PRETTY = """<!DOCTYPE html><html><head><meta charset="utf-8"><style>*{box-sizing:border-box}body{margin:0}[data-screen]{display:none}
+[data-screen].on{display:flex;flex-direction:column;height:100vh;overflow:hidden;position:relative}button,input{height:44px;flex:none;min-width:44px;border:1px solid #888}
+.sc{flex:1;overflow-y:auto}.r{display:flex;gap:8px;justify-content:center}.two{display:grid;grid-template-columns:1fr 1fr;gap:8px}.two input{width:100%%}ul{margin:0;padding:0;list-style:none}
+.tabs{display:flex}.tabs button{flex:1}.menu button{display:block}.ov{position:absolute;inset:0;background:#0008;display:flex;align-items:center;justify-content:center}.dlg{background:#fff;padding:16px;width:280px}</style></head><body>
+<div data-screen="%s"><h1>表單</h1><p id="msg">還沒動</p><div class="sc" data-part="scroll"><div class="two"><div><input value="甲"></div><div><input value="乙"></div></div>
+<ul><li>王小明</li><li>李大華</li><li>陳小美</li></ul><p id="long">一段普通的字</p><div style="height:700px"></div><p>最下面</p></div>
+<div class="menu"><button data-id="btn_m1" %s>改名</button><button data-id="btn_m2" %s>刪掉</button></div>
+<div class="r" id="row"><button data-id="btn_no" %s>取消</button><button data-id="btn_yes" %s>送出</button></div>
+<div class="tabs" data-part="tabs"><button data-part="tab" aria-current="page" data-id="btn_t1" %s><span>首頁</span></button><button data-part="tab" data-id="btn_t2" onclick="go('%s')"><span>我的</span></button></div></div>
+<div data-screen="%s"><div class="ov" data-part="overlay"><div class="dlg" role="dialog"><h1>要送出嗎</h1><div class="r" data-part="actions"><button data-id="btn_back" onclick="go('%s')">不要</button><button data-id="btn_ok" onclick="go('%s')">好的</button></div></div></div></div>
+<script>function go(i){location.hash=i} function show(){var i=location.hash.slice(1)||'%s';document.querySelectorAll('[data-screen]').forEach(function(e){e.className=e.dataset.screen===i?'on':''})} onhashchange=show;show()</script></body></html>""" % (
+        A, say("改名中"), say("已刪掉"), say("清空"), say("已送出"), say("重新整理"), B, B, A, A, A)
+    def ugly(a, b): assert a in PRETTY, a; return PRETTY.replace(a, b)
+    yes = 'data-id="btn_yes" %s>' % say("已送出")
+    lay = {
+        "排版都對": (LAY, PRETTY, ""),
+        "按鈕沒有置中": (LAY, ugly('class="r" id="row"', 'class="r" id="row" style="justify-content:flex-start"'), "排版:「取消、送出」偏左"),
+        "空白佔位的那一排": (LAY, ugly('id="row">', 'id="row"><i style="width:60px"></i>'), "排版:「取消、送出」偏右"),
+        "同一排一高一低": (LAY, ugly(yes, yes[:-1] + ' style="margin-top:9px;height:52px">'), "一高一低"),
+        "左右兩欄錯開": (LAY, ugly('<div><input value="乙">', '<div><div style="height:12px"></div><input value="乙">'), "左右兩欄第 1 格沒對齊"),
+        "選單疊字": (LAY, ugly('data-id="btn_m2"', 'style="margin-top:-20px" data-id="btn_m2"'), "疊在一起"),
+        "文字被切掉": (LAY, ugly('<p id="long">一段普通的字</p>', '<p style="width:60px;overflow:hidden;white-space:nowrap">一段比框框還要長很多的字</p>'), "左右被切掉"),
+        "清單有一列歪掉": (LAY, ugly("<li>李", '<li style="padding-left:9px">李'), "文字沒跟同一張清單對齊"),
+        "按過之後才歪掉": (LAY, ugly(say("已送出"), "onclick=\"msg.textContent='已送出';row.style.justifyContent='flex-end'\""), "按了「送出」之後,排版:「取消、送出」偏右"),
+        "跳出小視窗後,按鈕沒置中": (LAY, ugly('data-part="actions"', 'data-part="actions" style="justify-content:flex-end"'), "排版:「不要、好的」偏右"),
+        "遮罩沒有蓋滿": (LAY, ugly("inset:0;", "inset:0 0 90px 0;"), "遮罩沒有蓋滿畫面"),
+        "手指點不到的小按鈕": (LAY, ugly('data-id="btn_m1"', 'style="height:24px" data-id="btn_m1"'), "只有 24px 高"),
+        "亮錯分頁": (LAY, ugly(' aria-current="page"', "").replace('data-id="btn_t2"', 'aria-current="page" data-id="btn_t2"'), "這頁是「首頁」"),
+        "用「可以左右滑」躲檢查": (LAY, ugly('class="r" id="row"', 'class="r" id="row" data-part="hscroll" style="justify-content:flex-start"'), "其實不能滑"),
+        "用「格狀」躲檢查": (LAY, ugly("<ul>", '<ul data-part="grid">'), "其實不是"),
+        "小視窗沒標遮罩": (LAY, ugly(' data-part="overlay"', ""), "量不到"),
+        "文件有清單,一個都量不到": (LAY, re.sub(r"<(/?)(ul|li)>", r"<\1div>", PRETTY), "一個都量不到"),
+        "畫面沒有填滿": (LAY, ugly("height:100vh", "height:80vh"), "沒有剛好填滿")}
+    cases.update(lay)
+    only = os.environ.get("ONLY")                                # 改到一半先跑幾個;這樣跑一定不算過
+    if only: cases = {k: v for k, v in cases.items() if k in {"好的", "多種結果都對", "排版都對"} | set(only.split(","))}
     with ThreadPoolExecutor(3) as pool:
         got = dict(zip(cases, pool.map(lambda c: g.click_through(c[0], c[1]), cases.values())))
     check("好的會過,每個畫面一張圖", got["好的"][0] == [] and set(got["好的"][1]) == {A, B}, got["好的"][0])
     if os.environ.get("KEEP_SHOT"): open(os.environ["KEEP_SHOT"], "wb").write(got["好的"][1][A])
     check("失敗的結果也各截一張圖", got["多種結果都對"][0] == [] and set(g.outcome_shots(TWO)) <= set(got["多種結果都對"][1]), got["多種結果都對"][0])
+    n = got["排版都對"][2]
+    check("排版都對:每一項都真的量到", n and all(n[k] for k in ("center", "list", "current", "dialog", "touch")) and not n["message"], n)
+    if os.environ.get("KEEP_LAY"): open(os.environ["KEEP_LAY"], "wb").write(got["排版都對"][1][A])
     for name, (_, _, word) in list(cases.items())[1:]:
         if word: red(name, got[name][0], word)
         else: check(name, got[name][0] == [], got[name][0])
 
 shutil.rmtree(T, ignore_errors=True)
-print("\n%d 過,%d 沒過" % (ok, fail)); sys.exit(1 if fail or ok < 46 else 0)
+print("\n%d 過,%d 沒過" % (ok, fail)); sys.exit(1 if fail or ok < 90 or os.environ.get("ONLY") else 0)

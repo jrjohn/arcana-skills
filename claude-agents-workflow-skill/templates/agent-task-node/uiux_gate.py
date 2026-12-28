@@ -28,6 +28,7 @@ SCHEMA = {
             "id": {"type": "string", "pattern": "^%s$" % SCREEN_ID.pattern}, "name": _TEXT, "description": _TEXT,
             "requirements": {"type": "array", "items": {"type": "string"}},
             "entry": {"type": "string", "description": "不是從別的畫面點過來的才寫:從哪裡進來(例:點通知)。第一個畫面不用寫"},
+            "tab": {"type": "string", "description": "有底部分頁才寫:這個畫面亮著的那一個分頁的文字"},
             "terminal": {"type": "string", "description": "這個畫面本來就走不出去才寫:為什麼(例:強制更新,只能去商店)"},
             "elements": {"type": "array", "items": {"type": "object", "required": ["id", "type", "spec"], "properties": {
                 "id": _TEXT, "type": _TEXT, "spec": _TEXT, "requirement": {"type": "string"}}}},
@@ -43,6 +44,52 @@ SCHEMA = {
                             "to": {"type": "string", "description": "同 to:去哪個畫面;留在同一個畫面就空字串"},
                             "shows": {"type": "string", "minLength": 1, "description": "按了之後畫面上一定看得到的文字(逐字)"}}}}}}}}}},
 }
+
+
+# ── 排版檢查的設定。規則本身在 uiux_layout.mjs(原檔照抄),這裡只說「哪個東西是什麼」 ─────────────
+
+def _part(*names):
+    return ",".join('[data-part~="%s"]' % n for n in names)
+
+
+NOTHING = ":not(*)"
+LAYOUT_NAMES = {
+    "scroll": _part("scroll"), "hscroll": _part("hscroll"), "overlay": _part("overlay"),
+    "dialog": "dialog,[role=dialog]," + _part("dialog"), "btns": _part("actions"),
+    "frame": "button,[role=button],dialog,[role=dialog]," + _part("card", "message", "dialog"),
+    "tab": _part("tab"), "tabs": _part("tabs"), "on": "[aria-current],[aria-selected=true]",
+    "nav": _part("nav"), "drawer": _part("drawer"), "drawerOn": "[data-drawer-open]", "message": _part("message"),
+    "listItem": "li," + _part("item"), "listLine": NOTHING, "listBox": "ul,ol," + _part("list"), "listSkip": _part("grid"),
+    "nested": "li li", "menuItem": "[role=menuitem]", "skip": "img,svg," + _part("avatar"), "field": _part("field"),
+    "end": NOTHING, "search": _part("search"), "tapSkip": NOTHING,
+    "layers": "dialog,[role=dialog],header,footer," + _part("dialog", "tabs", "nav", "drawer", "scroll"), "proto": _part("proto")}
+LAYOUT_LABEL = {"center": "按鈕置中、間距、同一排一樣高", "list": "清單對齊", "message": "對話沒有黏在一起", "current": "亮的分頁是目前頁面",
+                "dialog": "跳出的小視窗", "touch": "手指點得到、沒有疊在一起", "float": "浮動按鈕沒有蓋住字"}
+
+
+def layout_settings(raw=None):
+    """專案自己的名稱與例外(main 的 .arcana/project.json 的 `uiuxLayout`)。回傳 (設定, 問題)。寫錯要說,不可以默默不檢查。"""
+    raw = {} if raw is None else raw
+    if not isinstance(raw, dict):
+        return None, "uiuxLayout 要是一個物件"
+    names, tab, left = (raw.get(k) or {} for k in ("names", "tab", "left"))
+    text = lambda d: isinstance(d, dict) and all(isinstance(v, str) and v.strip() for v in d.values())
+    if set(raw) - {"names", "tab", "left", "dialogAtBottom"} or not isinstance(raw.get("dialogAtBottom", False), bool):
+        return None, "uiuxLayout 只能有 names、tab、left、dialogAtBottom(是/否)"
+    if not text(names) or set(names) - set(LAYOUT_NAMES):
+        return None, "uiuxLayout.names 有不認得的名稱或空的值:%s" % "、".join(sorted(set(names) - set(LAYOUT_NAMES)) if isinstance(names, dict) else [])
+    if not text(tab) or not text(left):
+        return None, "uiuxLayout.tab 要寫分頁名稱、left 要寫為什麼可以靠左,都不能空"
+    names = {**LAYOUT_NAMES, **names}
+    return {"names": names, "tab": tab, "left": {names["hscroll"]: "可以左右滑的一排", **left}, "dialogAtBottom": raw.get("dialogAtBottom", False)}, ""
+
+
+def layout_gaps(spec, counts):
+    """文件說有、卻一個都沒量到 = 沒有檢查,不能當成通過。"""
+    kinds = " ".join(str(e.get("type") or "") for s in spec["screens"] for e in s.get("elements") or []).lower()
+    want = {"list": ("list", "清單", "列表"), "dialog": ("dialog", "modal", "小視窗", "對話框"), "message": ("bubble", "泡泡")}
+    return ["排版:文件有「%s」這種元件,prototype 卻一個都量不到。照說明標上 data-part" % next(w for w in ws if w in kinds)
+            for k, ws in want.items() if any(w in kinds for w in ws) and not counts.get(k)]
 
 
 def with_screens(schema):
@@ -67,6 +114,8 @@ def brief(slug):
 - 每個畫面都要從第一個畫面一路點得到。從通知或外部連結進來的,在 `entry` 寫從哪裡來。
 - 作業系統提供的畫面,`to` 寫 `system:<名稱>`,只准用這幾個:%s。自己 App 的畫面不可以寫成系統畫面。
 
+- 有底部分頁的畫面,`tab` 寫亮著的那一個分頁的文字。
+
 **二、用 Write 工具寫 `docs/specs/%s/prototype/index.html`(相對於目前工作目錄)**
 - 一個檔就能打開:CSS 與 JS 都寫在裡面,**不載入任何外部網址**,不連 API,用假資料。介面文字用繁體中文。
 - 每個畫面一個容器,標 `data-screen="<畫面 ID>"`,同一時間只看得到一個。
@@ -78,6 +127,14 @@ def brief(slug):
 - 按鈕的條件預設成立:一打開畫面就按得動,按了就到清單寫的地方。必填欄位先填好假資料。
 - 系統畫面用一個假的代替,標 `data-system="<名稱>"`,點了才出現。
 - 只寫這一個檔,不要改其他檔案,不要 commit。
+
+**三、排版也會用尺量,打開時、每次按過之後都量**
+- 每個 `data-screen` 剛好填滿螢幕(寬 100vw、高 100vh、body 沒有邊界);內容太長就在裡面放一塊 `data-part="scroll"` 上下捲,整頁不可以左右捲。
+- 並排的按鈕:整組在正中間、間距一樣、一樣高、上下對齊。不要用空白的格子占位。左右兩欄的表單,第幾格就和第幾格一樣高。
+- 手機和平板:每個按得動的東西、每個輸入框至少 44×44px,彼此不可以疊在一起。
+- 字不可以被切掉、不可以跑出按鈕或卡片、不可以和底色太像。
+- 清單用 `ul`/`li`(或 `data-part="list"`、`"item"`),每一列的文字左邊對齊;前面的頭像標 `data-part="avatar"`。
+- 照這些名字標,檢查才認得:`overlay`(灰色遮罩,蓋滿畫面,小視窗放在它裡面)、`dialog`、`actions`(小視窗的按鈕排)、`tabs` 與 `tab`(文字包在 `span`,亮的加 `aria-current="page"`)、`nav`(側邊選單,亮的那項要和 `h1` 一樣)、`message`(一則對話)、`card`、`search`、`hscroll`(真的可以左右滑的一排)、`grid`(真的是格狀的)。
 """ % ("、".join("`%s`(%s)" % kv for kv in SYSTEM_SCREENS.items()), slug))
 
 
@@ -157,11 +214,12 @@ def doc_problems(spec):
         if len(ids) > 1 and not any(t in ids and t != s["id"] for t in _targets(s)) and not str(s.get("terminal") or "").strip()]
 
 
-def click_through(spec, html, image=None):
-    """真的點一遍。回傳 (問題清單, {畫面 ID: png})。瀏覽器跑不起來也是問題,不是通過。"""
-    with open(os.path.join(HERE, "uiux_click.js"), encoding="utf-8") as f:
-        js = f.read()
-    want = {"html": html, "device": spec["device"], "screens": [
+def click_through(spec, html, layout=None, image=None):
+    """真的點一遍,順便量排版。回傳 (問題清單, {畫面 ID: png}, {排版項目: 量了幾個})。瀏覽器跑不起來也是問題,不是通過。"""
+    js, rule = (open(os.path.join(HERE, n), encoding="utf-8").read() for n in ("uiux_click.js", "uiux_layout.mjs"))
+    layout = layout or layout_settings()[0]
+    tabs = {**{s["id"]: s["tab"].strip() for s in spec["screens"] if str(s.get("tab") or "").strip()}, **layout["tab"]}
+    want = {"html": html, "device": spec["device"], "layout": {**layout, "tab": tabs, "js": rule}, "screens": [
         {"id": s["id"], "buttons": [{"id": b["id"], "text": b["text"].strip(), "to": b.get("to") or "",
                                      "outcomes": [{"case": o["case"], "to": o.get("to") or "", "shows": o["shows"].strip()}
                                                   for o in b.get("outcomes") or []]} for b in s["buttons"]]} for s in spec["screens"]]}
@@ -174,12 +232,14 @@ def click_through(spec, html, image=None):
             input=json.dumps(want), capture_output=True, text=True, timeout=300)
         got = json.loads(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 else None
     except Exception as e:                                       # noqa: BLE001
-        return ["瀏覽器沒跑成,不能當作檢查過:%s" % str(e)[-200:]], {}
+        return ["瀏覽器沒跑成,不能當作檢查過:%s" % str(e)[-200:]], {}, {}
     if not isinstance(got, dict):
-        return ["瀏覽器沒跑成,不能當作檢查過:%s" % (r.stderr or "")[-300:]], {}
+        return ["瀏覽器沒跑成,不能當作檢查過:%s" % (r.stderr or "")[-300:]], {}, {}
     shots = {k: base64.b64decode(v) for k, v in got["shots"].items()}
     lost = [i for i in [s["id"] for s in spec["screens"]] + outcome_shots(spec) if not shots.get(i, b"").startswith(b"\x89PNG")]
-    return got["problems"] + ["%s:沒有截圖" % i for i in lost if not any(p.startswith(i.split("--")[0]) for p in got["problems"])], shots
+    counts = got.get("layout") or {}
+    return got["problems"] + layout_gaps(spec, counts) + [
+        "%s:沒有截圖" % i for i in lost if not any(p.startswith(i.split("--")[0]) for p in got["problems"])], shots, counts
 
 
 # ── 收好的一份:文件、prototype、截圖放在一起,寫程式那一關從這裡拿 ─────────────────────────────
@@ -256,6 +316,9 @@ def screens_markdown(spec):
             out += [_row(b["id"], o["case"], _where(o.get("to"), ""), o["shows"], "![%s](images/%s/%s--%s--%s.png)" % (
                 o["case"], spec["device"], s["id"], b["id"], o["case"])) for b, o in others]
         out += ["", "**UI 原型參考**:", "", "![%s](images/%s/%s.png)" % (s["id"], spec["device"], s["id"]), ""]
+    if isinstance(spec.get("layoutChecked"), dict):
+        out += ["### 排版檢查", "", "| 項目 | 量了幾個 |", "|---|---|"]
+        out += [_row(label, spec["layoutChecked"].get(k) or "沒有檢查(畫面上沒有這種東西)") for k, label in LAYOUT_LABEL.items()] + [""]
     return "\n".join(out)
 
 

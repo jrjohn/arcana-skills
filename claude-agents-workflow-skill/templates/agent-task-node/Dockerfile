@@ -70,8 +70,8 @@ RUN chmod 755 /usr/local/bin/crs-sqlite && mkdir -p /root/bin \
     && ln -sf /usr/local/bin/crs-sqlite /root/bin/crs-sqlite
 
 COPY server.py /usr/local/bin/agent-task-node.py
-# 畫面關的檢查:uiux_gate.py 由 server.py 匯入,uiux_click.js 送進無頭瀏覽器的容器跑。
-COPY uiux_gate.py uiux_click.js /usr/local/bin/
+# 畫面關的檢查:uiux_gate.py 由 server.py 匯入,uiux_click.js 與排版規則 uiux_layout.mjs 送進無頭瀏覽器的容器跑。
+COPY uiux_gate.py uiux_click.js uiux_layout.mjs /usr/local/bin/
 
 ENV PORT=8090 \
     AGENT_TASK_TIMEOUT=900 \
