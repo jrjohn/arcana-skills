@@ -162,6 +162,25 @@ r = m.implement_flow(dict(job, dry_run=True))
 check("寫程式的人一開始就看得到 prototype,提示詞也有說", wrote and wrote[0][1] and "畫面照這份做" in wrote[0][0], r)
 want = {"docs/specs/feat-x/" + n for n in g.expected_files(DOC)}
 check("PR 裡有 UIUX.md、prototype、截圖", want <= set(r.get("filesChanged") or []), r)
+# 追蹤欄要在最後補:再放一次畫面檔會重寫 SRS.md,先補就被蓋掉(arcana-im #28)。替身腳本:--write 補字,--check 看字還在不在。
+TRACE = """import sys
+f = "docs/specs/%s/SRS.md" % sys.argv[2]; t = open(f).read()
+if sys.argv[1] == "--write":
+    open("docs/specs/%s/TEST-CASES.md" % sys.argv[2], "w").write("x"); open(f, "w").write(t + "WORD")
+else:
+    ok = "追蹤欄補好了" in t; print("" if ok else "SDD 追蹤欄對不上"); sys.exit(0 if ok else 1)
+"""
+G("clone", "-q", hub, os.path.join(T, "s1"))
+def trace_round(word):
+    os.makedirs(T + "/s1/scripts", exist_ok=True); open(T + "/s1/scripts/spec-trace.py", "w").write(TRACE.replace("WORD", word))
+    G("add", "-A", cwd=T + "/s1"); G("commit", "-qm", "trace", cwd=T + "/s1"); G("push", "-q", "origin", "main", cwd=T + "/s1")
+    return m.implement_flow(dict(job, dry_run=True, design={"uiuxSpec": json.dumps(DOC), "srs": json.dumps({"overview": "需求"})}))
+r = trace_round("追蹤欄補好了")
+got = subprocess.run(["git", "-C", os.path.join(T, "ws2"), "show", "HEAD:docs/specs/feat-x/SRS.md"], capture_output=True, text=True).stdout
+check("有畫面的單子:補好的追蹤欄沒有被蓋掉", "追蹤欄補好了" in got and not r.get("error"), (r, got[-200:]))
+r = trace_round("沒有補")
+check("壞例子要紅:規格對照沒過就不開 PR,而且說出哪裡不對", "不開 PR" in str(r.get("error")) and "追蹤欄對不上" in str(r.get("error")), r)
+G("rm", "-rq", "scripts", cwd=T + "/s1"); G("commit", "-qm", "no trace", cwd=T + "/s1"); G("push", "-q", "origin", "main", cwd=T + "/s1")
 G("clone", "-q", hub, os.path.join(T, "s2")); open(os.path.join(T, "s2/.gitignore"), "w").write("*.png\n")
 G("add", "-A", cwd=T + "/s2"); G("commit", "-qm", "ig", cwd=T + "/s2"); G("push", "-q", "origin", "main", cwd=T + "/s2")
 r = m.implement_flow(dict(job, dry_run=True))

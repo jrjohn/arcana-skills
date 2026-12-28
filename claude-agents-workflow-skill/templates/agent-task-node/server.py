@@ -5338,6 +5338,17 @@ def _write_test_cases(workdir, slug):
     return [rel] if os.path.isfile(os.path.join(workdir, rel)) else []
 
 
+def _spec_trace_check(workdir, slug):
+    """交件前跑一次 CI 也會跑的規格對照。回傳哪裡不對;空字串 = 過了,或這個產品沒有這支腳本。"""
+    script = os.path.join(workdir, "scripts", "spec-trace.py")
+    if not os.path.isfile(script) or not os.path.isfile(os.path.join(workdir, "docs", "specs", slug, "SRS.md")):
+        return ""
+    r = _wall_run(["python3", script, "--check", slug], cwd=workdir, timeout=120)
+    if r.returncode == 0:
+        return ""
+    return _redact_secrets((r.stdout or r.stderr or "").strip()[-1500:]) or "spec-trace.py 結束碼 %s,沒有說原因" % r.returncode
+
+
 def _tc_brief(payload, how):
     """這張單的測試案例清單,放進提示。沒有就是空字串。"""
     srs = _spec_text("srs", payload, _pv(payload, "srs", None) or _obj(_pv(payload, "design", None)).get("srs"))
@@ -7087,8 +7098,10 @@ def implement_flow(payload):
         print("[agent-task-node] selftest-gate: %s" % selftest_status)
 
         spec_files = write_specs(workdir, slug, payload) + write_review_artifacts(workdir, slug, payload)
-        spec_files += _write_test_cases(workdir, slug)
         ui_files, ui_why = _place_uiux(workdir, slug, payload)   # 再放一次:寫程式時被改掉的換回來
+        # 一定排在最後:上一行會整份重寫 SRS.md,先補的追蹤欄會被蓋掉(2026-12-29 arcana-im #28,CI 因此紅)。
+        spec_files += _write_test_cases(workdir, slug)
+        trace_why = _spec_trace_check(workdir, slug)
         if spec_files:
             # 同一個名字,同一個錯。這行比上面那行更早存在,只是排在後面 ——
             # 前面先炸,它就永遠沒機會執行,於是這顆地雷躺著沒被踩到。
@@ -7122,6 +7135,9 @@ def implement_flow(payload):
             else:
                 return {"error": "commit failed: %s" % (cm.stderr or cm.stdout)[-500:]}
         lost = [x for x in ui_files if _git("cat-file", "-e", "HEAD:" + x).returncode != 0]
+        if trace_why:                                            # CI 第一步也是它;在這裡先知道,不必排隊等 CI
+            return _with_rescue({"error": "規格對照沒過,不開 PR:" + trace_why, "pushed": False},
+                                workdir, payload, repo, base, slug, start)
         if ui_why or lost:                                       # 例:.gitignore 擋掉圖片
             return _with_rescue({"error": "PR 裡少了畫面文件:" + (ui_why or "、".join(lost)), "pushed": False},
                                 workdir, payload, repo, base, slug, start)
