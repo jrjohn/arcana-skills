@@ -93,7 +93,10 @@ const VIEW = { phone: [390, 844], tablet: [1024, 768], desktop: [1280, 800] };
           if (!/auto|scroll/.test(getComputedStyle(e).overflowX)) { no('其實不能滑'); continue; }
           if (e.querySelector('table,td,th,tr,[role=table],[role=grid],[role=treegrid],[role=row],[role=cell],[role=gridcell]') || e.closest('table')) no('裡面卻是表格');
           if (e.matches(`main,[role=main],[data-screen],${N.scroll}`) || e.querySelector(`main,[role=main],${N.scroll}`)) no('卻是整個內容區');
-          if (e.scrollWidth <= e.clientWidth + 1) continue;          // 沒有東西被藏起來,下面不用量
+          // 動作按鈕(取消/確定)一定要查置中,不能靠這個名字躲掉。
+          const fits = e.scrollWidth <= e.clientWidth + 1, btn = (k) => k.matches('button,[role=button]');
+          if (e.closest(N.btns) || e.querySelector(N.btns) || (fits && e.closest(N.dialog) && kids.length > 1 && kids.every(btn))) { no('卻是動作按鈕,要置中'); continue; }
+          if (fits) continue;          // 沒有東西被藏起來,下面不用量
           if (kids.length < 2 || [...e.childNodes].some((t) => t.nodeType === 3 && t.data.trim())) { no('裡面卻不是一個一個的小東西'); continue; }
           // 連裡面跑出去的也算進來量,包一層再撐大也躲不過。
           const size = kids.map((k) => { const rs = [k, ...k.querySelectorAll('*')].filter(seen).map((x) => x.getBoundingClientRect());

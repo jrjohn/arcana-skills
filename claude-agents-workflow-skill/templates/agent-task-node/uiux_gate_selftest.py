@@ -241,6 +241,8 @@ else:
         "用 div 排成的多列假表格貼名字": (LAY, ugly('<p id="long">', slide(chip * 12).replace("display:flex", "display:grid;grid-template-columns:repeat(6,100px)") + '<p id="long">'), "裡面卻不只一排"),
         "假表格一欄一欄包起來貼名字": (LAY, ugly('<p id="long">', slide(("<div style='flex:none;width:100px'>" + "<p>格</p>" * 4 + "</div>") * 8) + '<p id="long">'), "裡面卻是大塊的東西"),
         "包一層小的、裡面撐大": (LAY, ugly('<p id="long">', slide('<div style="flex:none;width:50px;height:40px"><div style="width:900px;height:200px">一大塊</div></div>' * 2) + '<p id="long">'), "裡面卻是大塊的東西"),
+        "小視窗的取消/確定靠左,貼名字躲置中": (LAY, ugly('class="r" data-part="actions"', 'class="r" data-part="actions hscroll" style="justify-content:flex-start;overflow-x:auto"'), "卻是動作按鈕"),
+        "同上,連 actions 都不標": (LAY, ugly('class="r" data-part="actions"', 'class="r" data-part="hscroll" style="justify-content:flex-start;overflow-x:auto"'), "卻是動作按鈕"),
         "整個內容區貼名字": (LAY, ugly('data-part="scroll"', 'data-part="scroll hscroll"'), "卻是整個內容區"),
         "用「格狀」躲檢查": (LAY, ugly("<ul>", '<ul data-part="grid">'), "其實不是"),
         "小視窗沒標遮罩": (LAY, ugly(' data-part="overlay"', ""), "量不到"),
@@ -262,4 +264,4 @@ else:
         else: check(name, got[name][0] == [], got[name][0])
 
 shutil.rmtree(T, ignore_errors=True)
-print("\n%d 過,%d 沒過" % (ok, fail)); sys.exit(1 if fail or ok < (102 if browser else 60) or os.environ.get("ONLY") else 0)
+print("\n%d 過,%d 沒過" % (ok, fail)); sys.exit(1 if fail or ok < (104 if browser else 60) or os.environ.get("ONLY") else 0)
