@@ -121,6 +121,11 @@ check("壞例子要紅:設定讀不到,不可以當成沒有設定", "讀不到"
 check("壞例子要紅:設定的名稱打錯", "不認得" in settings(0, '{"uiuxLayout":{"names":{"tabz":".t"}}}')[1])
 check("壞例子要紅:可以靠左卻沒寫原因", "為什麼" in settings(0, '{"uiuxLayout":{"left":{".x":""}}}')[1])
 check("專案的名稱蓋過共用的,其他不變", (lambda n: n["tab"] == ".t" and n["tabs"] == g.LAYOUT_NAMES["tabs"])(settings(0, '{"uiuxLayout":{"names":{"tab":".t"}}}')[0]["names"]))
+rep = lambda raw, **n: dict(g.layout_report(g.layout_settings(raw)[0], n))
+check("壞例子要說出來:專案把清單檢查關掉", "關掉了" in rep({"names": {"listItem": ":not(*)"}}, center=2)["清單對齊"])
+check("壞例子要說出來:專案改的名稱一個都沒中", "改過名稱" in rep({"names": {"tabs": ".nope"}})["亮的分頁是目前頁面"])
+check("畫面上真的沒有 ≠ 關掉", rep({})["清單對齊"] == "沒有檢查(畫面上沒有這種東西)" and rep({}, list=4)["清單對齊"] == "4")
+check("專案的每個例外都列出來", rep({"names": {"tapSkip": "*"}, "left": {".x": "表格"}}).get("專案自己的設定 names.tapSkip") == "`*`")
 _l, m._uiux_layout = m._uiux_layout, lambda p: (None, "讀不到專案的排版設定:x")
 r = flow((DOC, HTML)); m._uiux_layout = _l
 check("壞例子要紅:設定讀不到就停,連設計都不叫", r.get("ran") is False and "讀不到" in r["error"] and not CALLS, r)
@@ -247,4 +252,4 @@ else:
         else: check(name, got[name][0] == [], got[name][0])
 
 shutil.rmtree(T, ignore_errors=True)
-print("\n%d 過,%d 沒過" % (ok, fail)); sys.exit(1 if fail or ok < (90 if browser else 56) or os.environ.get("ONLY") else 0)
+print("\n%d 過,%d 沒過" % (ok, fail)); sys.exit(1 if fail or ok < (94 if browser else 60) or os.environ.get("ONLY") else 0)
