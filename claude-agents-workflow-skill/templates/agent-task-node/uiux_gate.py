@@ -16,7 +16,8 @@ DEVICES = ("phone", "tablet", "desktop")
 # 作業系統或第三方提供、我們畫不了也改不了的畫面。固定名單:自己 App 的畫面不可以用這個名義躲過檢查。
 # 要加新的,先問經理。
 SYSTEM_SCREENS = {"apple-login": "Apple 登入", "camera": "相機", "file-picker": "檔案選擇器",
-                  "photo-picker": "照片選擇器", "permission-dialog": "系統權限詢問", "share-sheet": "系統分享選單"}
+                  "photo-picker": "照片選擇器", "permission-dialog": "系統權限詢問", "share-sheet": "系統分享選單",
+                  "passkey-setup": "登入伺服器(Keycloak)的綁定通行密鑰頁"}
 
 _TEXT = {"type": "string", "minLength": 1}
 SCHEMA = {
