@@ -84,7 +84,28 @@ const VIEW = { phone: [390, 844], tablet: [1024, 768], desktop: [1280, 800] };
         const root = document.querySelector(N.root), r = root.getBoundingClientRect(), out = [];
         if (Math.abs(r.left) > 1 || Math.abs(r.top) > 1 || Math.abs(r.right - innerWidth) > 1 || Math.abs(r.bottom - innerHeight) > 1) out.push(`畫面沒有剛好填滿(${r.width.toFixed(0)}×${r.height.toFixed(0)},應該是 ${innerWidth}×${innerHeight})`);
         // 「可以左右滑」「格狀」會少量幾條,所以要真的是才算,不能貼個名字就躲過。
-        for (const e of root.querySelectorAll(N.hscroll)) if (seen(e) && !/auto|scroll/.test(getComputedStyle(e).overflowX)) out.push('標了可以左右滑,其實不能滑');
+        // 能左右滑的只准「一排小東西」(標籤、小圖示)。寬表格、一大塊內容包一層再貼名字,正是要擋的。
+        // 上限從 Arcana IM 原型量來(2026-12-28,手機與平板 40 處):會滑的列,裡面最高 44px、最寬 169px;看照片那頁 320px 高,全是圖沒有字。
+        const HIGH = 56, WIDE = 240;
+        for (const e of root.querySelectorAll([N.hscroll, N.hscrollOk].filter(Boolean).join(','))) {
+          if (!seen(e)) continue;
+          const no = (m) => out.push(`標了可以左右滑,${m}`), kids = [...e.children].filter(seen);
+          if (!/auto|scroll/.test(getComputedStyle(e).overflowX)) { no('其實不能滑'); continue; }
+          if (e.querySelector('table,td,th,tr,[role=table],[role=grid],[role=treegrid],[role=row],[role=cell],[role=gridcell]') || e.closest('table')) no('裡面卻是表格');
+          if (e.matches(`main,[role=main],[data-screen],${N.scroll}`) || e.querySelector(`main,[role=main],${N.scroll}`)) no('卻是整個內容區');
+          // 動作按鈕(取消/確定)一定要查置中,不能靠這個名字躲掉。
+          const fits = e.scrollWidth <= e.clientWidth + 1, btn = (k) => k.matches('button,[role=button]');
+          if (e.closest(N.btns) || e.querySelector(N.btns) || (fits && e.closest(N.dialog) && kids.length > 1 && kids.every(btn))) { no('卻是動作按鈕,要置中'); continue; }
+          if (fits) continue;          // 沒有東西被藏起來,下面不用量
+          if (kids.length < 2 || [...e.childNodes].some((t) => t.nodeType === 3 && t.data.trim())) { no('裡面卻不是一個一個的小東西'); continue; }
+          // 連裡面跑出去的也算進來量,包一層再撐大也躲不過。
+          const size = kids.map((k) => { const rs = [k, ...k.querySelectorAll('*')].filter(seen).map((x) => x.getBoundingClientRect());
+            return { top: k.getBoundingClientRect().top, h: Math.max(...rs.map((r) => r.bottom)) - Math.min(...rs.map((r) => r.top)), w: Math.max(...rs.map((r) => r.right)) - Math.min(...rs.map((r) => r.left)) }; });
+          if (Math.max(...size.map((x) => x.top)) - Math.min(...size.map((x) => x.top)) > HIGH / 2) no('裡面卻不只一排');
+          const photo = kids.every((k) => !k.innerText?.trim() && (k.matches('img,svg,canvas,video') || k.querySelector('img,svg,canvas,video')));
+          const big = size.find((x) => x.h > HIGH || x.w > WIDE);
+          if (big && !photo) no(`裡面卻是大塊的東西(${big.w.toFixed(0)}×${big.h.toFixed(0)},上限 ${WIDE}×${HIGH})`);
+        }
         for (const e of root.querySelectorAll(N.listSkip)) if (seen(e) && !/grid/.test(getComputedStyle(e).display)) out.push('標了格狀排列,其實不是');
         let dialog = 0;
         for (const e of root.querySelectorAll(N.overlay)) { e.toggleAttribute('data-uiux-open', !!seen(e)); if (seen(e)) dialog++; }

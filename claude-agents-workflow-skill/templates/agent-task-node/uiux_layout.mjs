@@ -14,6 +14,7 @@ export const NAMES = {
   root: '#phone',                      // 整個畫面
   scroll: '.scroll',                   // 上下捲的內容區
   hscroll: '.hs',                      // 本來就可以左右滑的一排
+  hscrollOk: '',                       // 手機上准許左右滑的一排（例如 '.hs'）。空的＝一個都不准
   overlay: '.ov', opened: '.open',     // 跳出視窗的遮罩；打開時多的 class
   dialog: '.dlg,.sheet', btns: '.btns', // 跳出視窗本體；裡面那排按鈕
   frame: 'button,.btn,.bub,.card,.kd,.dlg', // 字不可以跑出去的框
@@ -35,7 +36,7 @@ export const NAMES = {
 // 底部分頁：這幾個畫面要亮哪一個
 export const TAB = { 'SCR-WORK-001-workbench': '工作台', 'SCR-MSG-001-chat-list': '聊天', 'SCR-WORK-010-directory': '通訊錄', 'SCR-CALL-001-call-history': '通話', 'SCR-PROFILE-001-me': '我的' };
 // 本來就該靠左的按鈕群（不查置中，間距照查）。要加新的一定要寫原因
-export const LEFT = { '.hs': '可以左右滑的一排', '.ta1': '寫在文字下面的小按鈕', '.pic div': '頭像右邊的按鈕', '.rx': '訊息下面的表情回應', '#kl.g': '收藏的格狀卡片，照順序從左排', '.act': '後台卡片裡的按鈕，靠左', '.rgs': '各區卡片，放不下就換行，照順序從左排', 'tbody': '表格變成的卡片，照順序從左排', '.mc': '數字卡片，放不下就換行', '.cds [data-t=act]': '卡片下面的按鈕', '.pad': '手機數字鍵盤，0 固定在中間、刪除在右邊' };
+export const LEFT = { '.mg': '圖示格子，照順序從左排，最後一排可以不滿', '.hs': '可以左右滑的一排', '.ta1': '寫在文字下面的小按鈕', '.pic div': '頭像右邊的按鈕', '.rx': '訊息下面的表情回應', '#kl.g': '收藏的格狀卡片，照順序從左排', '.act': '後台卡片裡的按鈕，靠左', '.rgs': '各區卡片，放不下就換行，照順序從左排', 'tbody': '表格變成的卡片，照順序從左排', '.mc': '數字卡片，放不下就換行', '.cds [data-t=act]': '卡片下面的按鈕', '.pad': '手機數字鍵盤，0 固定在中間、刪除在右邊' };
 // 在頁面裡量：文字有沒有被切掉、跑出畫面、跑出按鈕
 export const layoutFn = N => { const root = document.querySelector(N.root) || document.body, R = root.getBoundingClientRect(), out = new Set(), w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   for (let t; t = w.nextNode();) { const s = t.data.trim(); if (!s) continue; const p = t.parentElement; if (p.closest('[aria-hidden=true],svg,script,style')) continue; const cs = getComputedStyle(p); if (cs.visibility === 'hidden') continue;
@@ -112,7 +113,7 @@ export const touchFn = N => { const root = document.querySelector(N.root), R = r
   if (document.documentElement.scrollWidth > W + 1) out.add('整頁太寬，會左右捲');
   const bs = [...top.querySelectorAll('button,[role=button],a[href],input,select,textarea')].filter(e => vis(e) && !e.matches(N.tapSkip));
   for (const e of bs) { const r = (e.matches('input') && e.closest(N.search) || e).getBoundingClientRect(); if (r.height < 43.5) out.add(`「${nm(e)}」只有 ${r.height.toFixed(0)}px 高，手指不好點`); if (r.width < 43.5) out.add(`「${nm(e)}」只有 ${r.width.toFixed(0)}px 寬，手指不好點`); }
-  for (const e of [top, ...top.querySelectorAll('*')]) { const c = getComputedStyle(e); if (/auto|scroll/.test(c.overflowX) && e.scrollWidth > e.clientWidth + 1 && vis(e)) out.add(`「${nm(e)}」要左右捲才看得完`); }
+  for (const e of [top, ...top.querySelectorAll('*')]) { const c = getComputedStyle(e); if (/auto|scroll/.test(c.overflowX) && e.scrollWidth > e.clientWidth + 1 && vis(e) && !(N.hscrollOk && e.matches(N.hscrollOk))) out.add(`「${nm(e)}」要左右捲才看得完`); }
   for (const e of top.querySelectorAll('td')) { if (!vis(e) || getComputedStyle(e).display !== 'table-cell') continue; const r = e.getBoundingClientRect(), g = document.createRange(); g.selectNodeContents(e); const lines = new Set([...g.getClientRects()].filter(x => x.width > 1).map(x => Math.round(x.top / 12))).size; if (r.width < 90 && lines >= 3) out.add(`表格欄位「${nm(e)}」太窄（${r.width.toFixed(0)}px），字會一個一個往下排`); }
   const lay = e => e.closest(N.layers); for (let i = 0; i < bs.length; i++) for (let j = i + 1; j < bs.length; j++) { const a = bs[i], b = bs[j]; if (a.contains(b) || b.contains(a) || lay(a) !== lay(b)) continue; const x = a.getBoundingClientRect(), y = b.getBoundingClientRect(); if (Math.min(x.right, y.right) - Math.max(x.left, y.left) > 2 && Math.min(x.bottom, y.bottom) - Math.max(x.top, y.top) > 2 && !a.closest(N.btns) === !b.closest(N.btns)) out.add(`「${nm(a)}」和「${nm(b)}」疊在一起`); }
   if (ov) { const d = ov.querySelector(N.dialog).getBoundingClientRect(); if (d.top < -1 || d.bottom > H + 1) out.add('小視窗比畫面高，有一段看不到'); for (const b of [...ov.querySelectorAll(N.btns)].flatMap(b => [...b.querySelectorAll('button')])) { const r = b.getBoundingClientRect(); if (r.top < 0 || r.bottom > H + 1) out.add(`小視窗的「${nm(b)}」在畫面外面，按不到`); } if (W < 700 && (d.width < W - 1 || Math.abs(d.bottom - H) > 1)) out.add('手機上的小視窗沒有貼齊下面、沒有整寬'); }

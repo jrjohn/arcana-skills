@@ -216,6 +216,8 @@ else:
 <script>function go(i){location.hash=i} function show(){var i=location.hash.slice(1)||'%s';document.querySelectorAll('[data-screen]').forEach(function(e){e.className=e.dataset.screen===i?'on':''})} onhashchange=show;show()</script></body></html>""" % (
         A, say("改名中"), say("已刪掉"), say("清空"), say("已送出"), say("重新整理"), B, B, A, A, A)
     def ugly(a, b): assert a in PRETTY, a; return PRETTY.replace(a, b)
+    chip = '<span style="flex:none;width:90px;height:36px">標籤</span>'
+    slide = lambda inner: '<div data-part="hscroll" style="display:flex;overflow-x:auto">' + inner + "</div>"
     yes = 'data-id="btn_yes" %s>' % say("已送出")
     lay = {
         "排版都對": (LAY, PRETTY, ""),
@@ -232,13 +234,23 @@ else:
         "手指點不到的小按鈕": (LAY, ugly('data-id="btn_m1"', 'style="height:24px" data-id="btn_m1"'), "只有 24px 高"),
         "亮錯分頁": (LAY, ugly(' aria-current="page"', "").replace('data-id="btn_t2"', 'aria-current="page" data-id="btn_t2"'), "這頁是「首頁」"),
         "用「可以左右滑」躲檢查": (LAY, ugly('class="r" id="row"', 'class="r" id="row" data-part="hscroll" style="justify-content:flex-start"'), "其實不能滑"),
+        "標籤列真的可以左右滑,可以": (LAY, ugly('<p id="long">', slide(chip * 8) + '<p id="long">'), ""),
+        "一張一張滑的照片,可以": (LAY, ugly('<p id="long">', slide('<span style="flex:none;width:390px;height:320px"><svg width="390" height="320"></svg></span>' * 3) + '<p id="long">'), ""),
+        "要左右捲才看得完,又沒有標": (LAY, ugly('<p id="long">', slide(chip * 8).replace(' data-part="hscroll"', "") + '<p id="long">'), "要左右捲才看得完"),
+        "寬表格貼名字": (LAY, ugly('<p id="long">', slide("<table><tr>" + "<td style='min-width:100px'>格</td>" * 8 + "</tr></table>") + '<p id="long">'), "裡面卻是表格"),
+        "用 div 排成的多列假表格貼名字": (LAY, ugly('<p id="long">', slide(chip * 12).replace("display:flex", "display:grid;grid-template-columns:repeat(6,100px)") + '<p id="long">'), "裡面卻不只一排"),
+        "假表格一欄一欄包起來貼名字": (LAY, ugly('<p id="long">', slide(("<div style='flex:none;width:100px'>" + "<p>格</p>" * 4 + "</div>") * 8) + '<p id="long">'), "裡面卻是大塊的東西"),
+        "包一層小的、裡面撐大": (LAY, ugly('<p id="long">', slide('<div style="flex:none;width:50px;height:40px"><div style="width:900px;height:200px">一大塊</div></div>' * 2) + '<p id="long">'), "裡面卻是大塊的東西"),
+        "小視窗的取消/確定靠左,貼名字躲置中": (LAY, ugly('class="r" data-part="actions"', 'class="r" data-part="actions hscroll" style="justify-content:flex-start;overflow-x:auto"'), "卻是動作按鈕"),
+        "同上,連 actions 都不標": (LAY, ugly('class="r" data-part="actions"', 'class="r" data-part="hscroll" style="justify-content:flex-start;overflow-x:auto"'), "卻是動作按鈕"),
+        "整個內容區貼名字": (LAY, ugly('data-part="scroll"', 'data-part="scroll hscroll"'), "卻是整個內容區"),
         "用「格狀」躲檢查": (LAY, ugly("<ul>", '<ul data-part="grid">'), "其實不是"),
         "小視窗沒標遮罩": (LAY, ugly(' data-part="overlay"', ""), "量不到"),
         "文件有清單,一個都量不到": (LAY, re.sub(r"<(/?)(ul|li)>", r"<\1div>", PRETTY), "一個都量不到"),
         "畫面沒有填滿": (LAY, ugly("height:100vh", "height:80vh"), "沒有剛好填滿")}
     cases.update(lay)
     only = os.environ.get("ONLY")                                # 改到一半先跑幾個;這樣跑一定不算過
-    if only: cases = {k: v for k, v in cases.items() if k in {"好的", "多種結果都對", "排版都對"} | set(only.split(","))}
+    if only: cases = {k: v for k, v in cases.items() if k in {"好的", "多種結果都對", "排版都對"} | set(only.split("|"))}
     with ThreadPoolExecutor(3) as pool:
         got = dict(zip(cases, pool.map(lambda c: g.click_through(c[0], c[1]), cases.values())))
     check("好的會過,每個畫面一張圖", got["好的"][0] == [] and set(got["好的"][1]) == {A, B}, got["好的"][0])
@@ -252,4 +264,4 @@ else:
         else: check(name, got[name][0] == [], got[name][0])
 
 shutil.rmtree(T, ignore_errors=True)
-print("\n%d 過,%d 沒過" % (ok, fail)); sys.exit(1 if fail or ok < (94 if browser else 60) or os.environ.get("ONLY") else 0)
+print("\n%d 過,%d 沒過" % (ok, fail)); sys.exit(1 if fail or ok < (104 if browser else 60) or os.environ.get("ONLY") else 0)

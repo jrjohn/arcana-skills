@@ -54,7 +54,7 @@ def _part(*names):
 
 NOTHING = ":not(*)"
 LAYOUT_NAMES = {
-    "scroll": _part("scroll"), "hscroll": _part("hscroll"), "overlay": _part("overlay"),
+    "scroll": _part("scroll"), "hscroll": _part("hscroll"), "hscrollOk": _part("hscroll"), "overlay": _part("overlay"),
     "dialog": "dialog,[role=dialog]," + _part("dialog"), "btns": _part("actions"),
     "frame": "button,[role=button],dialog,[role=dialog]," + _part("card", "message", "dialog"),
     "tab": _part("tab"), "tabs": _part("tabs"), "on": "[aria-current],[aria-selected=true]",
