@@ -148,6 +148,19 @@ check("新的 Rust 函式不在報告裡 → 不綠,點名", lambda: red(F, "pub
 check("新的 Swift / Kotlin 不在報告裡 → 不綠", lambda: red("ios/Sources/Room.swift", "let a = 1") and red("android/Room.kt", "val a = 1"))
 check("Rust 只有宣告(trait 簽名、mod)→ 不擋", lambda: lost(F, "pub mod a;", "pub trait T {", "    fn join(&self, a: [u8; 4])", "        -> bool;", "}")["allPass"] is True)
 check("註解掉的函式、build.rs → 不擋", lambda: lost(F, "// fn a() { }")["allPass"] is True and lost("server/build.rs", "fn main() {", "}")["allPass"] is True)
+# Java 介面沒有一行可以量,報告裡不會有它(arcana-im #28 被誤判)。要看整個檔。
+def java(src, on_disk=True):
+    with tempfile.TemporaryDirectory() as root:
+        if on_disk: open(root + "/A.java", "w").write(src)
+        return m._needs_measuring("+++ b/A.java\n@@ -1 +1,1 @@\n+    boolean ok();\n", ["A.java"], root)
+check("Java 只有方法名字的介面 → 不擋", lambda: all(java(x) == [] for x in (
+    "package a;\n/** 說明 { = } */\npublic interface A {\n  // x = 1\n  boolean ok();\n  @Named(\"{=}\") V go(String a) throws E;\n}\n",
+    "interface A<T extends B> extends C<T>, D {\n  interface Inner { void x(); }\n}")))
+check("壞例子要紅:Java 有東西可以量的 → 照樣要量", lambda: all(java(x) == ["A.java"] for x in (
+    "interface A { default boolean ok() { return true; } }", "interface A { static int n() { return 1; } }",
+    "interface A { int N = compute(); }", "class A { boolean ok() { return true; } }", "interface A { void x(); class B { } }",
+    "interface A { void x(); }\nclass B { void y() { run(); } }", "enum A { X, Y }", "record A(int x) { }", "@interface A { String value(); }")))
+check("壞例子要紅:Java 檔讀不到 → 當成要量", lambda: java("interface A { }", on_disk=False) == ["A.java"])
 DIFF = _d
 # 一個 repo 兩個服務:各自要過,不能互相掩護。
 TWO = json.loads(json.dumps(BASE))

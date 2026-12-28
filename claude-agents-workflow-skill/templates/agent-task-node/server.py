@@ -9738,10 +9738,21 @@ def _added_lines(diff):
     return out
 
 
-def _needs_measuring(diff, files):
+def _java_only_signatures(src):
+    """整個 Java 檔只有介面與方法名字,一行可以執行的都沒有。看不出來就回 False(= 要量)。"""
+    t = re.sub(r'"(?:\\.|[^"\\\n])*"', '""', src)                 # 字串裡的符號不算
+    t = re.sub(r"/\*.*?\*/|//[^\n]*", "", t, flags=re.S)
+    if "=" in t or "->" in t or not re.search(r"\binterface\s+\w", t):   # 常數、lambda 會產生程式
+        return False
+    # 每一個 { 都只能是介面自己的開頭;方法內容、class、enum、record 都要量。
+    return all(re.search(r"(?<!@)\binterface\s+\w[^;{}]*$", t[:m.start()]) for m in re.finditer(r"\{", t))
+
+
+def _needs_measuring(diff, files, root=None):
     """覆蓋率報告裡找不到的檔 → 其中真的有程式要量的。
 
     Rust 只有宣告的檔(mod、struct、trait 的簽名)本來就不會出現在報告裡;有函式內容卻不在 = 沒人量它。
+    Java 的介面也一樣(2026-12-29 arcana-im #28 被誤判);要看整個檔,只看改動分不出是不是在方法裡面。
     別的語言分不出來,一律當成要量。"""
     text, cur = {}, None
     for ln in (diff or "").splitlines():
@@ -9753,6 +9764,13 @@ def _needs_measuring(diff, files):
     def real(p):
         if p.endswith("/build.rs"):                                # 編譯時才跑,工具量不到
             return False
+        if p.endswith(".java") and root:
+            try:
+                with open(os.path.join(root, p), encoding="utf-8") as f:
+                    if _java_only_signatures(f.read()):
+                        return False
+            except (OSError, ValueError):
+                pass                                               # 讀不到 = 不知道 → 當成要量
         t = re.sub(r"//[^\n]*", "", text.get(p, ""))
         return bool(re.search(r"\bfn\s+\w+[^;{]*\{", re.sub(r"\[[^\[\]]*\]", "", t)) if p.endswith(".rs") else t.strip())
     return [p for p in files if real(p)]
@@ -9976,7 +9994,7 @@ def _service_test_flow(payload, repo, branch, base, svc):
                 why.append(("coverage", "%s覆蓋率 %.1f%% 低於 %.0f%%" % (who, cov, want)))
         cov = None if None in covs else min(covs)
         new_cov, unmeasured = _new_code_coverage(lcov_new, added, exact=many)
-        unmeasured = _needs_measuring(d.stdout, unmeasured)
+        unmeasured = _needs_measuring(d.stdout, unmeasured, wd)
         try:
             aq = _arch_qube(payload, wd)
         except Exception as e:                                   # noqa: BLE001
