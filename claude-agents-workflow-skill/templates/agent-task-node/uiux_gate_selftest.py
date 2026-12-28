@@ -73,6 +73,8 @@ red("上一次測試的紀錄", W(lambda w: w.update(runId="old")), "不是這�
 red("別的 commit 的紀錄", W(lambda w: w.update(commit="c0")), "不是這個 commit")
 red("做出來少一顆按鈕", W(lambda w: w["events"].pop(1)), "App 裡沒有按過")
 red("按鈕去錯地方", W(lambda w: w["events"].__setitem__(4, ev(5, B, "btn_logout", B))), "App 去了")
+red("App 有一種錯誤,文件沒寫", W(lambda w: w["events"].insert(3, dict(ev(3.5, A, "btn_login", A), case="expired", text="過期"))), "btn_login,情況 expired:App 走過,文件沒有寫")
+red("App 有一顆按鈕,文件沒寫", W(lambda w: w["events"].insert(2, ev(2.5, A, "btn_help", A))), "btn_help:App 走過,文件沒有寫")
 red("前後接不起來", W(lambda w: w["events"].pop(3)), "接不起來")
 
 W2 = lambda f: g.walk_problems(TWO, (lambda w: (f(w), w)[1])(copy.deepcopy(WALK)), "r1", "c1")

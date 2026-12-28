@@ -98,7 +98,7 @@ const VIEW = { phone: [390, 844], tablet: [1024, 768], desktop: [1280, 800] };
       if (!text.includes(b.text) && !((await el.getAttribute('aria-label')) || '').includes(b.text)) bad(`${at}:prototype 寫的是「${text.slice(0, 40)}」`);
       const before = await look(p);
       if (want.case && await has()) bad(`${at}:還沒按就看得到「${want.shows}」`);
-      await el.click({ timeout: 2000 });
+      await el.click({ timeout: 8000 });      // 電腦忙的時候 2 秒不夠,會冤枉設計
       await p.waitForTimeout(400);
       const there = await visible(p, 'data-screen');
       if (want.to.startsWith('system:')) {

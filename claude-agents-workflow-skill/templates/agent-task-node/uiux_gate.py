@@ -291,6 +291,11 @@ def walk_problems(spec, walk, run_id, commit):
         seen.add(to)
         # 系統畫面關掉後回到原本的畫面。
         here = here if to.startswith("system:") else to
+    # App 走過、文件沒寫的:文件漏了。需求有幾種錯誤機器讀不出來,但測試走了幾種看得到。
+    wrote = {(s["id"], b["id"], c) for s in spec["screens"] for b in s["buttons"]
+             for c in ["", *[o["case"] for o in b.get("outcomes") or []]]}
+    for sid, bid, case in sorted(set(went) - wrote, key=str):
+        out.append("%s 的按鈕 %s%s:App 走過,文件沒有寫" % (sid, bid, ",情況 " + case if case else ""))
     for s in spec["screens"]:
         if s["id"] not in seen:
             out.append("%s:文件有這個畫面,App 裡沒有走到" % s["id"])
