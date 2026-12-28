@@ -38,6 +38,7 @@ import tempfile
 import threading
 import uuid
 import xml.etree.ElementTree as ET
+import uiux_gate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CLAUDE = shutil.which("claude") or "/usr/local/bin/claude"
@@ -745,6 +746,7 @@ def _service_decl(profile):
         units.append({"compose": compose, "service": str(d["service"]).strip(),
                       "lcov": str(d.get("lcov") or "/app/coverage/lcov.info").strip(),
                       "lcovAll": str(d.get("lcovAll") or "").strip(),   # 一個檔都沒跳過的報告:新程式用這份量
+                      "uiWalk": str(d.get("uiWalk") or "").strip(),     # UI 測試一邊點一邊寫的紀錄(uiux_gate.walk_problems)
                       "protected": [compose, *[str(x).strip() for x in d.get("protected") or [] if str(x).strip()]]})
     dirs = [os.path.dirname(u["compose"]) for u in units]
     if len(units) > 1 and (len(set(dirs)) < len(dirs) or "" in dirs):
@@ -5440,20 +5442,60 @@ def run_claude_generic(payload):
             prompt = prompt + "\n" + brief
         prompt = prompt + consult_brief(payload)
     prompt, schema = _with_books(prompt, json.dumps(_generic_schema(payload)), payload)
-    slug = str(_pv(payload, "slug") or "")
-    proto_wd = _ensure_checkout(payload) if node == "uiux" and _SPEC_SLUG_RE.fullmatch(slug) else None
-    if not proto_wd:
-        return _with_doc_check(node, payload, prompt, schema, _invoke_claude(prompt, schema, payload, 1800))
+    if node == "uiux":
+        return _run_uiux(prompt, schema, payload)
+    return _with_doc_check(node, payload, prompt, schema, _invoke_claude(prompt, schema, payload, 1800))
+
+
+# worker 等這個節點 1800 秒。第一次最多寫 1200 秒,剩下的留給檢查與補做一次。
+_UIUX_BUDGET, _UIUX_FIRST, _UIUX_CHECK = 1740, 1200, 240
+
+
+def _run_uiux(prompt, schema, payload):
+    """UI/UX 關:文件、prototype、截圖三樣到齊而且對得上,才算完成。
+
+    缺什麼就告訴同一個節點補一次;還是缺,回 `ran: false` —— worker 本來就會因此不開始寫程式,停下來等人。"""
+    began, slug = time.time(), str(_pv(payload, "slug") or "")
+    store = _uiux_store(payload.get("_piid"))
+
+    def not_done(why):
+        print("[agent-task-node] uiux %s 沒完成:%s" % (slug, why[:1500]), flush=True)
+        return {"ran": False, "error": "畫面關沒完成:" + _redact_secrets(why)[:1500]}
+    if not _SPEC_SLUG_RE.fullmatch(slug) or not store:
+        return not_done("沒有功能代號或沒有地方存 prototype")
+    shutil.rmtree(store, ignore_errors=True)                     # 上一輪的不能被當成這一輪的
+    workdir = _ensure_checkout(payload)
+    if not workdir:
+        return not_done("拿不到這個產品的程式碼")
     # 要寫檔,所以這個節點也要寫檔權限(同 implement:牆內、拋棄式的 checkout)。
-    shutil.rmtree(os.path.join(proto_wd, "docs", "specs", slug, "prototype"), ignore_errors=True)
-    result = _invoke_claude(prompt + _prototype_brief(slug), schema,
-                            dict(payload, skip_permissions=True), 1800)
-    try:
-        said = collect_prototype(payload, proto_wd)
-    except Exception as e:                                       # noqa: BLE001
-        said = "收原型時出錯:%s" % str(e)[:160]                    # 少一份原型不該弄丟整份 UI 規格
-    print("[agent-task-node] prototype %s: %s" % (slug, said), flush=True)
-    return result
+    rw, schema = dict(payload, skip_permissions=True), uiux_gate.with_screens(schema)
+    prompt += uiux_gate.brief(slug)
+    shutil.rmtree(os.path.join(workdir, "docs", "specs", slug, "prototype"), ignore_errors=True)
+    out, problems = _invoke_claude(prompt, schema, rw, _UIUX_FIRST), []
+    for repairing in (False, True):
+        if not isinstance(out, dict):
+            return not_done("沒有交出文件")
+        if "INPUT_INCOMPLETE" in json.dumps(out, ensure_ascii=False):
+            return not_done("他說輸入不完整:" + json.dumps(out, ensure_ascii=False)[:800])
+        html, why = _read_prototype(workdir, slug)
+        problems, shots = uiux_gate.doc_problems(out) + ([why] if why else []), {}
+        if not problems:
+            problems, shots = uiux_gate.click_through(out, html)
+        if not problems:
+            uiux_gate.save(store, {k: v for k, v in out.items() if not k.startswith("_")}, _redact_secrets(html), shots)
+            print("[agent-task-node] uiux %s:%d 個畫面都打得開、按鈕都點過,截圖 %d 張"
+                  % (slug, len(out["screens"]), len(shots)), flush=True)
+            return out
+        left = int(_UIUX_BUDGET - _UIUX_CHECK - (time.time() - began))
+        if repairing or left < 120:
+            break
+        print("[agent-task-node] uiux %s:%d 個問題,請他補一次" % (slug, len(problems)), flush=True)
+        mine = {k: v for k, v in out.items() if not k.startswith("_")}
+        out = _invoke_claude(
+            prompt + "\n\n## 你剛交的沒有通過檢查\n只修下面列的問題,其他維持原樣。prototype 還在原本的位置,直接改它;"
+            "再重新輸出**完整**的 JSON。\n" + "\n".join("- " + x for x in problems[:60])
+            + "\n\n你剛交的:\n```json\n" + json.dumps(mine, ensure_ascii=False) + "\n```\n", schema, rw, left)
+    return not_done("%d 個問題:%s" % (len(problems), ";".join(problems[:20])))
 
 
 def run_smoke(payload):
@@ -6250,6 +6292,8 @@ def write_specs(workdir, slug, payload):
     if not slug:
         return written
     base = os.path.join("docs", "specs", str(slug))
+    # worker 給 implement 的 uiuxSpec 有長度上限,會被截短;畫面關收好的那一份才是完整的。
+    ui = uiux_gate.load(_uiux_store(payload.get("_piid"))) if _pv(payload, "uiuxSpec", None) else None
     node_of = {"srs": "SA", "sdd": "SD", "uiuxSpec": "UI/UX"}
     for name, key in (("SRS.md", "srs"), ("SDD.md", "sdd"), ("UIUX.md", "uiuxSpec")):
         # **`_pv`,不是 `payload.get`。** SA / SD / uiux 走的是 `do_execute`,它把每一個
@@ -6262,6 +6306,8 @@ def write_specs(workdir, slug, payload):
         # 這是同一天內第三次踩到同一個坑(_intake_form_section 兩處、這裡一處)。
         # `_pv` 的 docstring 早就寫出這個差異,而全檔 29 處用了它,唯獨這裡沒有。
         raw = _pv(payload, key, None)
+        if key == "uiuxSpec" and ui:
+            raw = {k: v for k, v in ui.items() if k not in uiux_gate.SCHEMA}
         # 空值判斷要在渲染**之前** —— 渲染器對 None 也會產出一份有標題的空殼,
         # 而一份空的 SDD 比沒有 SDD 更糟:它讓覆蓋率的分母看起來有東西。
         if raw in (None, "", {}, []):
@@ -6269,6 +6315,8 @@ def write_specs(workdir, slug, payload):
         body = _spec_markdown(key, str(slug), raw).strip()
         if not body:
             continue
+        if ui and key in ("sdd", "uiuxSpec"):
+            body += "\n\n## 畫面設計\n\n" + uiux_gate.screens_markdown(ui).strip()
         # 文件資訊表補上專案與實例 id —— 規格檔進了 git,這兩個 id 就跟著任何合併方式留下來。
         body = _stamp_spec_markdown(body, payload)
         rel = os.path.join(base, name)
@@ -6510,20 +6558,9 @@ def _docs_tail_commit(gh, repo, pr, sha):
         return sha, "加報告失敗:%s" % str(e)[:160]
 
 
-def _prototype_store(piid):
+def _uiux_store(piid):
     d = _review_dir()
-    return os.path.join(d, "%s__prototype.html" % _safe_seg(piid)) if d and piid else ""
-
-
-def _prototype_brief(slug):
-    return ("""
-## 另外交一份可以按的原型
-除了上面要求的 JSON,請用 Write 工具寫一個檔:`docs/specs/%s/prototype/index.html`(相對於目前工作目錄)。
-- 一個檔就能用瀏覽器打開:CSS 與 JS 都寫在檔案裡,**不載入任何外部網址**(字型、圖片、程式庫都不要)。
-- 把你設計的畫面做出來,主要的操作要按得動:切換、開關、送出後的樣子、空資料、錯誤。
-- 用假資料,不要連任何 API。介面文字用繁體中文。
-- 只寫這一個檔,不要改其他檔案,不要 commit。
-""" % slug)
+    return os.path.join(d, "%s__uiux" % _safe_seg(piid)) if d and piid else ""
 
 
 def _prototype_problem(html):
@@ -6541,38 +6578,57 @@ def _prototype_problem(html):
     return "載入外部網址:%s" % m.group(0)[-80:] if m else ""
 
 
-def collect_prototype(payload, workdir):
-    """uiux 節點寫完後,把原型從工作目錄收走(implement 會 `git clean` 掉它)。回傳一句結果。"""
-    slug, dst = str(_pv(payload, "slug") or ""), _prototype_store(payload.get("_piid"))
-    if not (workdir and dst and _SPEC_SLUG_RE.fullmatch(slug)):
-        return "沒有地方存"
+def _read_prototype(workdir, slug):
+    """節點寫好的 prototype。回傳 (內容, 不能收的理由)。"""
     src = os.path.join(workdir, "docs", "specs", slug, "prototype", "index.html")
     # 工作目錄是 AI 寫得到的:符號連結可以指到別的檔,那個檔會被放進 PR。
     if not os.path.isfile(src) or not os.path.realpath(src).startswith(os.path.realpath(workdir) + os.sep):
-        return "節點沒有交原型"
+        return "", "沒有交 prototype(docs/specs/%s/prototype/index.html)" % slug
     if os.path.getsize(src) > _PROTOTYPE_CAP * 4:
-        return "不收:太大"
+        return "", "prototype 太大"
     with open(src, encoding="utf-8", errors="replace") as f:
         html = f.read()
     why = _prototype_problem(html)
-    if why:
-        return "不收:%s" % why
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-    with open(dst, "w", encoding="utf-8") as f:
-        f.write(_redact_secrets(html))
-    return "收到(%d 字)" % len(html)
+    return ("", "prototype 不能收:%s" % why) if why else (html, "")
+
+
+def _place_uiux(workdir, slug, payload):
+    """有畫面的功能:把 UIUX.md、SDD.md、prototype、截圖放進工作目錄。回傳 (寫出的檔, 缺什麼)。
+
+    只看畫面關有沒有跑過(`uiuxSpec` 有沒有內容),不看 slug 或副檔名。沒有畫面的功能回 ([], "")。"""
+    if _pv(payload, "uiuxSpec", None) in (None, "", {}, [], "null"):
+        return [], ""
+    store = _uiux_store(payload.get("_piid"))
+    spec, base = uiux_gate.load(store), os.path.join(workdir, "docs", "specs", str(slug))
+    if not spec:
+        return [], "畫面關的 prototype 與截圖不在,不能開始寫畫面"
+    try:
+        uiux_gate.place(store, spec, base)
+    except OSError as e:
+        return [], "prototype 或截圖放不進去:%s" % str(e)[-200:]
+    write_specs(workdir, slug, payload)
+    lost = uiux_gate.missing_files(spec, base)
+    return ["docs/specs/%s/%s" % (slug, n) for n in uiux_gate.expected_files(spec)], ("少了:" + "、".join(lost)) if lost else ""
+
+
+def _uiux_brief(slug, files):
+    return ("""
+## 畫面照這份做
+這個功能的畫面已經設計好,放在工作目錄:`docs/specs/%s/UIUX.md`、`prototype/index.html`、`images/`(每個畫面一張截圖)。
+- **動手前先讀 UIUX.md、看每一張截圖。**
+- 每個畫面都要有;每顆按鈕都要有、文字相同、去的地方相同。
+- 按鈕的識別名稱(accessibility id / data-testid)用文件裡的 Element ID,畫面用畫面 ID,測試要靠它比對。
+- 做不到或不該照做的地方,在 `handoff` 逐條寫出哪一個、為什麼。不可以靜靜地改掉。
+- 這幾個檔由流程放,不要改它們。
+""" % slug) if files else ""
 
 
 def write_review_artifacts(workdir, slug, payload):
-    """implement 推 commit 前:把上一次的報告與 UI 原型放進同一個 PR。回傳寫出的相對路徑。"""
+    """implement 推 commit 前:把上一次的報告放進同一個 PR。回傳寫出的相對路徑。"""
     out, piid = [], payload.get("_piid")
     if not _SPEC_SLUG_RE.fullmatch(str(slug or "")):
         return out
     todo = {n: t for n, t in (_stashed_docs(piid=piid, slug=slug).get("docs") or {}).items() if n in REVIEW_DOCS}
-    proto = _prototype_store(piid)
-    if proto and os.path.isfile(proto):
-        with open(proto, encoding="utf-8") as f:
-            todo["prototype/index.html"] = f.read()
     for name, body in todo.items():
         rel = os.path.join("docs", "specs", str(slug), name)
         dst = os.path.join(workdir, rel)
@@ -6808,6 +6864,11 @@ def implement_flow(payload):
         # 燒掉 implement 31 分 + Test 25 分 + 一次 PM 審。
         selftest_baseline = _selftest_gaps(workdir)
 
+        # 有畫面的功能:寫程式之前,文件、prototype、截圖就要在工作目錄裡。少一樣就不開工。
+        ui_files, ui_why = _place_uiux(workdir, slug, payload)
+        if ui_why:
+            return {"error": "沒有開始寫程式:" + ui_why, "pushed": False}
+
         # --- Phase B: Claude writes code in the workdir (bound to the dev skill) ---
         design = payload.get("design")
         # The SRS is the most expensive artifact this pipeline makes — four rounds of intake
@@ -6859,6 +6920,7 @@ def implement_flow(payload):
                "不要安靜地繞過它照原樣再做一次,那正是前兩輪做過的事。\n```json\n"
                + json.dumps((design or {}).get("fixPlan"), ensure_ascii=False) + "\n```\n"
                if isinstance(design, dict) and design.get("fixPlan") else "")
+            + _uiux_brief(slug, ui_files)
             # The exam paper, handed over before the work rather than after it.
             + _acceptance_brief(payload, workdir)
             + _tc_brief(payload, "下面每一條是一個測試案例。你寫的測試,**名稱或註解要寫上它驗的那個編號**(例:`TC-ABC-001-2`),"
@@ -7007,6 +7069,7 @@ def implement_flow(payload):
 
         spec_files = write_specs(workdir, slug, payload) + write_review_artifacts(workdir, slug, payload)
         spec_files += _write_test_cases(workdir, slug)
+        ui_files, ui_why = _place_uiux(workdir, slug, payload)   # 再放一次:寫程式時被改掉的換回來
         if spec_files:
             # 同一個名字,同一個錯。這行比上面那行更早存在,只是排在後面 ——
             # 前面先炸,它就永遠沒機會執行,於是這顆地雷躺著沒被踩到。
@@ -7039,6 +7102,10 @@ def implement_flow(payload):
                       % (n_ahead, base), flush=True)
             else:
                 return {"error": "commit failed: %s" % (cm.stderr or cm.stdout)[-500:]}
+        lost = [x for x in ui_files if _git("cat-file", "-e", "HEAD:" + x).returncode != 0]
+        if ui_why or lost:                                       # 例:.gitignore 擋掉圖片
+            return _with_rescue({"error": "PR 裡少了畫面文件:" + (ui_why or "、".join(lost)), "pushed": False},
+                                workdir, payload, repo, base, slug, start)
         diff = _git("diff", "--name-only", "%s..HEAD" % base)
         files_changed = [l for l in diff.stdout.splitlines() if l.strip()]
         # dry_run: prove the clone + Claude-writes-code phase without opening a PR.
@@ -9754,6 +9821,15 @@ def _service_bar(payload, repo, base):
     return prof
 
 
+def _read_json_file(path):
+    """讀不到或不是 JSON 就 None。"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
 def _service_test_flow(payload, repo, branch, base, svc):
     """沒有網頁畫面的產品的 Test 關:PR 的程式碼在 **agent-dind** 裡跑它自己宣告的 compose 測試。
 
@@ -9806,6 +9882,11 @@ def _service_test_flow(payload, repo, branch, base, svc):
         want = float(prof["qualityBar"].get("coverage", 80))
         why, ok, bad, fails, passed_cases, covs = [], 0, 0, [], set(), []
         lcov_new = os.path.join(tmp, "lcov-new.info")
+        # 有畫面的功能:做出來的 App 要跟畫面文件對得上。編號每次現給,紀錄只能是這一次點出來的。
+        ui_spec, ui_run = uiux_gate.load(_uiux_store(payload.get("_piid"))), uuid.uuid4().hex
+        head = run(["git", "-C", wd, "rev-parse", "HEAD"], 60).stdout.strip()
+        if ui_spec and not any(u["uiWalk"] for u in units):
+            why.append(("uiWalk", "這個功能有畫面,但產品沒有宣告 test.service.uiWalk:沒有人證明畫面做對了"))
         # 每個服務各自要過:測試、覆蓋率都不拿別人的高分來抵。
         for u in units:
             who = "%s:" % u["dir"] if many else ""
@@ -9815,11 +9896,20 @@ def _service_test_flow(payload, repo, branch, base, svc):
             out = (b.stdout or "") + (b.stderr or "")
             code, stage = b.returncode, "build"
             if code == 0:
-                r = run(compose + ["run", "-T", "--name", u["cname"], u["service"]], 3600, cwd=wd, env=env)
+                r = run(compose + ["run", "-T", "--name", u["cname"], "-e", "ARCANA_UI_RUN_ID=" + ui_run,
+                                   "-e", "ARCANA_UI_COMMIT=" + head, u["service"]], 3600, cwd=wd, env=env)
                 out, code, stage = (r.stdout or "") + (r.stderr or ""), r.returncode, "test"
             u_ok, u_bad, u_fails, u_cases = _parse_test_output(out)
             ok, bad, fails = ok + u_ok, bad + u_bad, fails + u_fails
             passed_cases |= set(u_cases)
+            if ui_spec and u["uiWalk"]:
+                walk = os.path.join(tmp, "ui-walk.json")
+                if os.path.exists(walk):
+                    os.unlink(walk)
+                run(["docker", "cp", "%s:%s" % (u["cname"], u["uiWalk"]), walk], 300, env=env)
+                bad_ui = uiux_gate.walk_problems(ui_spec, _read_json_file(walk), ui_run, head)
+                if bad_ui:
+                    why.append(("uiWalk", "%s畫面跟文件對不上(%d 處):%s" % (who, len(bad_ui), ";".join(bad_ui[:20]))))
             lcov = os.path.join(tmp, "lcov.info")
             for old in (lcov, lcov + ".all"):
                 if os.path.exists(old):

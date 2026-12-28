@@ -1,0 +1,248 @@
+"""UI/UX 關的交件檢查:文件、prototype、截圖三樣都要有,而且說的是同一件事。
+
+2026-12-28 John 定:寫畫面要有依據。以前 prototype 沒交、或跟文件對不上,都只印一行 log 就往下走;
+寫程式的 AI 也看不到 prototype。這裡只有檢查與排版,不呼叫 AI。
+"""
+import base64
+import json
+import os
+import re
+import subprocess
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCREEN_ID = re.compile(r"SCR-[A-Z][A-Z0-9]*-\d{3}(-[a-z0-9]+)*")
+ELEMENT_ID = re.compile(r"[a-z][a-z0-9_]{1,59}")
+DEVICES = ("phone", "tablet", "desktop")
+# 作業系統或第三方提供、我們畫不了也改不了的畫面。固定名單:自己 App 的畫面不可以用這個名義躲過檢查。
+# 要加新的,先問經理。
+SYSTEM_SCREENS = {"apple-login": "Apple 登入", "camera": "相機", "file-picker": "檔案選擇器",
+                  "photo-picker": "照片選擇器", "permission-dialog": "系統權限詢問", "share-sheet": "系統分享選單"}
+
+_TEXT = {"type": "string", "minLength": 1}
+SCHEMA = {
+    "device": {"type": "string", "enum": list(DEVICES)},
+    "screens": {"type": "array", "minItems": 1, "items": {
+        "type": "object", "required": ["id", "name", "description", "elements", "buttons"], "properties": {
+            "id": {"type": "string", "pattern": "^%s$" % SCREEN_ID.pattern}, "name": _TEXT, "description": _TEXT,
+            "requirements": {"type": "array", "items": {"type": "string"}},
+            "entry": {"type": "string", "description": "不是從別的畫面點過來的才寫:從哪裡進來(例:點通知)。第一個畫面不用寫"},
+            "elements": {"type": "array", "items": {"type": "object", "required": ["id", "type", "spec"], "properties": {
+                "id": _TEXT, "type": _TEXT, "spec": _TEXT, "requirement": {"type": "string"}}}},
+            "buttons": {"type": "array", "items": {
+                "type": "object", "required": ["id", "text", "type", "to", "effect", "condition"], "properties": {
+                    "id": {"type": "string", "pattern": "^%s$" % ELEMENT_ID.pattern}, "text": _TEXT, "type": _TEXT,
+                    "to": {"type": "string", "description": "去哪個畫面 ID,或 system:<名稱>;留在同一個畫面就空字串"},
+                    "effect": {"type": "string", "description": "to 是空字串時必填:畫面上會變成怎樣"},
+                    "condition": {"type": "string"}}}}}}},
+}
+
+
+def with_screens(schema):
+    """在節點原本的輸出格式上,加上必填的畫面清單。"""
+    sch = json.loads(schema)
+    sch["properties"] = {**(sch.get("properties") or {}), **SCHEMA}
+    sch["required"] = sorted(set(sch.get("required") or []) | set(SCHEMA))
+    return json.dumps(sch, ensure_ascii=False)
+
+
+def brief(slug):
+    return ("""
+## 要交兩樣:畫面清單,和一份可以按的 prototype
+兩樣都會被機器檢查:瀏覽器會打開 prototype,照你的清單**每個畫面都開、每顆按鈕都真的點**。對不上就退回。這一段比前面「只輸出精簡 uiuxSpec」優先。
+
+**一、輸出 JSON 的 `device` 與 `screens`**
+- `device`:phone / tablet / desktop。
+- 每個畫面都要列,ID 像 `SCR-AUTH-001-login`(空的、出錯的、載入中的樣子,如果是獨立畫面也要列)。
+- `elements`:畫面上的元件與規格。`buttons`:**每一顆**按得動的東西(按鈕、連結、分頁、開關),寫清楚去哪個畫面;留在同一個畫面的,`to` 給空字串、`effect` 寫會變成怎樣。
+- 每個畫面都要從第一個畫面一路點得到。從通知或外部連結進來的,在 `entry` 寫從哪裡來。
+- 作業系統提供的畫面,`to` 寫 `system:<名稱>`,只准用這幾個:%s。自己 App 的畫面不可以寫成系統畫面。
+
+**二、用 Write 工具寫 `docs/specs/%s/prototype/index.html`(相對於目前工作目錄)**
+- 一個檔就能打開:CSS 與 JS 都寫在裡面,**不載入任何外部網址**,不連 API,用假資料。介面文字用繁體中文。
+- 每個畫面一個容器,標 `data-screen="<畫面 ID>"`,同一時間只看得到一個。
+- 網址加 `#<畫面 ID>` 就直接打開那個畫面。
+- 每顆按鈕標 `data-id="<按鈕 ID>"`,文字與清單相同。清單外不可以有按得動的東西。
+- 按鈕的條件預設成立:一打開畫面就按得動,按了就到清單寫的地方。必填欄位先填好假資料。
+- 系統畫面用一個假的代替,標 `data-system="<名稱>"`,點了才出現。
+- 只寫這一個檔,不要改其他檔案,不要 commit。
+""" % ("、".join("`%s`(%s)" % kv for kv in SYSTEM_SCREENS.items()), slug))
+
+
+def doc_problems(spec):
+    """文件本身說不說得通。回傳問題清單;[] = 可以。"""
+    screens = spec.get("screens") if isinstance(spec, dict) else None
+    if not isinstance(screens, list) or not screens or not all(isinstance(s, dict) for s in screens):
+        return ["文件沒有畫面清單(screens 是空的)"]
+    out, ids = [], [str(s.get("id") or "") for s in screens]
+    if spec.get("device") not in DEVICES:
+        out.append("device 要是 %s 其中一個" % " / ".join(DEVICES))
+    for s in screens:
+        sid = str(s.get("id") or "")
+        if not SCREEN_ID.fullmatch(sid):
+            out.append("畫面 ID「%s」格式不對,要像 SCR-AUTH-001-login" % sid[:60])
+        if ids.count(sid) > 1:
+            out.append("%s:畫面 ID 重複" % sid)
+        for k, label in (("name", "名稱"), ("description", "功能說明")):
+            if not str(s.get(k) or "").strip():
+                out.append("%s:沒有寫%s" % (sid, label))
+        els, buttons = s.get("elements"), s.get("buttons")
+        if not isinstance(buttons, list) or not all(isinstance(b, dict) for b in buttons):
+            out.append("%s:沒有按鈕清單" % sid)
+            continue
+        if not isinstance(els, list) or not all(isinstance(e, dict) for e in els) or not (els or buttons):
+            out.append("%s:沒有寫畫面上有什麼" % sid)
+        bids = [str(b.get("id") or "") for b in buttons]
+        for b in buttons:
+            bid, to = str(b.get("id") or ""), str(b.get("to") or "")
+            at = "%s 的按鈕 %s" % (sid, bid or "(沒有 ID)")
+            if not ELEMENT_ID.fullmatch(bid) or bids.count(bid) > 1:
+                out.append("%s:ID 格式不對或重複" % at)
+            if not str(b.get("text") or "").strip():
+                out.append("%s:沒有寫按鈕文字" % at)
+            if to.startswith("system:"):
+                if to[7:] not in SYSTEM_SCREENS:
+                    out.append("%s:「%s」不在系統畫面名單裡;自己 App 的畫面要列進 screens" % (at, to))
+            elif to and to not in ids:
+                out.append("%s:要去的畫面 %s 不在清單裡" % (at, to))
+            elif not to and not str(b.get("effect") or "").strip():
+                out.append("%s:沒有寫按了會怎樣" % at)
+    if out:
+        return sorted(set(out), key=out.index)
+    todo = [screens[0]["id"]] + [s["id"] for s in screens if str(s.get("entry") or "").strip()]
+    seen, by_id = set(), {s["id"]: s for s in screens}
+    while todo:
+        cur = todo.pop()
+        if cur not in seen:
+            seen.add(cur)
+            todo += [b["to"] for b in by_id[cur]["buttons"] if b.get("to") in by_id]
+    return ["%s:沒有任何按鈕走得到這個畫面" % i for i in ids if i not in seen]
+
+
+def click_through(spec, html, image=None):
+    """真的點一遍。回傳 (問題清單, {畫面 ID: png})。瀏覽器跑不起來也是問題,不是通過。"""
+    with open(os.path.join(HERE, "uiux_click.js"), encoding="utf-8") as f:
+        js = f.read()
+    want = {"html": html, "device": spec["device"], "screens": [
+        {"id": s["id"], "buttons": [{"id": b["id"], "text": b["text"].strip(), "to": b.get("to") or ""}
+                                    for b in s["buttons"]]} for s in spec["screens"]]}
+    try:
+        r = subprocess.run(
+            ["docker", "run", "--rm", "-i", "--network", "none", "--read-only", "--tmpfs", "/tmp:exec", "--cap-drop", "ALL",
+             "--security-opt", "no-new-privileges", "--memory", "1500m", "--pids-limit", "600", "-w", "/e2e",
+             "-e", "HOME=/tmp", "-e", "PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright", "--entrypoint", "node",
+             image or os.environ.get("TEST_RUNNER_IMAGE", "aaf-test-runner:local"), "-e", js],
+            input=json.dumps(want), capture_output=True, text=True, timeout=300)
+        got = json.loads(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 else None
+    except Exception as e:                                       # noqa: BLE001
+        return ["瀏覽器沒跑成,不能當作檢查過:%s" % str(e)[-200:]], {}
+    if not isinstance(got, dict):
+        return ["瀏覽器沒跑成,不能當作檢查過:%s" % (r.stderr or "")[-300:]], {}
+    shots = {k: base64.b64decode(v) for k, v in got["shots"].items()}
+    lost = [s["id"] for s in spec["screens"] if not shots.get(s["id"], b"").startswith(b"\x89PNG")]
+    return got["problems"] + ["%s:沒有截圖" % i for i in lost if not any(p.startswith(i + ":") for p in got["problems"])], shots
+
+
+# ── 收好的一份:文件、prototype、截圖放在一起,寫程式那一關從這裡拿 ─────────────────────────────
+
+def save(store, spec, html, shots):
+    os.makedirs(os.path.join(store, "shots"), exist_ok=True)
+    for sid, png in shots.items():
+        with open(os.path.join(store, "shots", sid + ".png"), "wb") as f:
+            f.write(png)
+    with open(os.path.join(store, "index.html"), "w", encoding="utf-8") as f:
+        f.write(html)
+    with open(os.path.join(store, "spec.json"), "w", encoding="utf-8") as f:     # 最後寫:有它才算收齊
+        json.dump(spec, f, ensure_ascii=False)
+
+
+def load(store):
+    """收齊的那一份的文件;沒有就 None。"""
+    try:
+        with open(os.path.join(store or "/nonexistent", "spec.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def expected_files(spec):
+    return ["UIUX.md", "prototype/index.html"] + ["images/%s/%s.png" % (spec["device"], s["id"]) for s in spec["screens"]]
+
+
+def place(store, spec, base):
+    """prototype 與截圖放進 `base`(docs/specs/<功能>)。回傳寫出的相對名稱。UIUX.md 由 write_specs 寫。"""
+    out = []
+    for name in expected_files(spec)[1:]:
+        src = os.path.join(store, "index.html" if name.endswith(".html") else os.path.join("shots", os.path.basename(name)))
+        dst = os.path.join(base, name)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        with open(src, "rb") as f, open(dst, "wb") as g:
+            g.write(f.read())
+        out.append(name)
+    return out
+
+
+def missing_files(spec, base):
+    """`base` 裡少了哪幾樣(空檔也算少)。"""
+    return [n for n in expected_files(spec) if not os.path.isfile(os.path.join(base, n)) or not os.path.getsize(os.path.join(base, n))]
+
+
+def _row(*cells):
+    return "| %s |" % " | ".join(re.sub(r"\s+", " ", str(c or "-")).replace("|", "\\|").strip() or "-" for c in cells)
+
+
+def screens_markdown(spec):
+    """每個畫面一節:元件表、Button Navigation、UI 原型參考。UIUX.md 與 SDD.md 用同一份。"""
+    out = []
+    for s in spec["screens"]:
+        out += ["### %s: %s" % (s["id"], s["name"]), "", "| 屬性 | 內容 |", "|-----|------|", _row("**畫面 ID**", s["id"]),
+                _row("**畫面名稱**", s["name"]), _row("**對應需求**", ", ".join(s.get("requirements") or []))]
+        out += [_row("**從哪裡進來**", s["entry"])] if s.get("entry") else []
+        out += ["", "**功能說明**:%s" % s["description"], "", "**UI 元件規格**:", "",
+                "| 元件 ID | 元件類型 | 規格 | 對應需求 |", "|---------|---------|------|----------|"]
+        out += [_row(e.get("id"), e.get("type"), e.get("spec"), e.get("requirement")) for e in s["elements"]]
+        out += ["", "**Button Navigation**:", "", "| Element ID | Element Text | Type | Target Screen | Condition |",
+                "|------------|--------------|------|---------------|-----------|"]
+        for b in s["buttons"]:
+            to = b.get("to") or ""
+            to = "系統畫面:%s" % SYSTEM_SCREENS[to[7:]] if to.startswith("system:") else to or "(留在這裡)%s" % b.get("effect")
+            out.append(_row(b["id"], b["text"], b.get("type"), to, b.get("condition")))
+        out += ["", "**UI 原型參考**:", "", "![%s](images/%s/%s.png)" % (s["id"], spec["device"], s["id"]), ""]
+    return "\n".join(out)
+
+
+# ── 測試關:做出來的 App 跟文件比 ──────────────────────────────────────────────────────
+
+def walk_problems(spec, walk, run_id, commit):
+    """`walk` 是 UI 測試**一邊點一邊寫**的紀錄,跟文件比。[] = 每個畫面、每顆按鈕都真的走過而且去對地方。
+
+    {"runId", "commit", "events": [{"at": 毫秒, "screen": 在哪, "button": 按了什麼, "arrived": 到了哪}]}
+    第一次打開 App 是 {"at", "launch": true, "arrived": 畫面}。執行編號由測試關每次現給;照抄文件的清單沒有
+    編號、沒有時間、也沒有前後接得起來的路。"""
+    if not isinstance(walk, dict) or not isinstance(walk.get("events"), list) or not walk["events"]:
+        return ["沒有「走過的畫面與按鈕」紀錄,不能當作做到了"]
+    if not run_id or walk.get("runId") != run_id:
+        return ["紀錄不是這一次測試寫的(執行編號對不上)"]
+    if not commit or walk.get("commit") != commit:
+        return ["紀錄不是這個 commit 的"]
+    out, here, last, seen, went = [], None, 0, set(), {}
+    for n, e in enumerate(walk["events"], 1):
+        if not isinstance(e, dict) or not isinstance(e.get("at"), (int, float)) or e["at"] <= last:
+            return ["第 %d 筆沒有時間,或時間沒有往前走:不是點的時候寫的" % n]
+        last, to = e["at"], str(e.get("arrived") or "")
+        if not e.get("launch"):
+            if e.get("screen") != here:
+                return ["第 %d 筆說在 %s 按按鈕,但上一步人在 %s:接不起來" % (n, e.get("screen"), here)]
+            went.setdefault((here, str(e.get("button") or "")), set()).add(to)
+        seen.add(to)
+        # 系統畫面關掉後回到原本的畫面。
+        here = here if to.startswith("system:") else to
+    for s in spec["screens"]:
+        if s["id"] not in seen:
+            out.append("%s:文件有這個畫面,App 裡沒有走到" % s["id"])
+        for b in s["buttons"]:
+            want, got = b.get("to") or s["id"], went.get((s["id"], b["id"]))
+            if not got:
+                out.append("%s 的按鈕 %s「%s」:App 裡沒有按過" % (s["id"], b["id"], b["text"]))
+            elif want not in got:
+                out.append("%s 的按鈕 %s:文件說去 %s,App 去了 %s" % (s["id"], b["id"], want, "、".join(sorted(got))))
+    return out

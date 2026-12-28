@@ -151,17 +151,13 @@ for label, html in (("外部程式庫", OK_HTML.replace("<script>", "<script src
     check("不收:" + label, m._prototype_problem(html) != "")
 pdir = os.path.join(wd, "docs/specs/feat-x/prototype")
 os.makedirs(pdir)
-P = {"_piid": "iid-1", "data": {"slug": "feat-x"}}
-check("沒交就說沒交", "沒有交" in m.collect_prototype(P, wd))
+check("沒交就說沒交", "沒有交" in m._read_prototype(wd, "feat-x")[1])
 os.symlink("/etc/hosts", os.path.join(pdir, "index.html"))
-check("符號連結指到外面 → 不收", "沒有交" in m.collect_prototype(P, wd) and not os.path.exists(m._prototype_store("iid-1")))
+check("符號連結指到外面 → 不收", "沒有交" in m._read_prototype(wd, "feat-x")[1])
 os.unlink(os.path.join(pdir, "index.html"))
 with open(os.path.join(pdir, "index.html"), "w") as fh:
     fh.write(OK_HTML)
-check("收得到(slug 在 data 底下)", "收到" in m.collect_prototype(P, wd))
-wd2 = os.path.join(TMP, "repo2")
-os.makedirs(wd2)
-check("implement 把原型放進 PR", "docs/specs/feat-x/prototype/index.html" in m.write_review_artifacts(wd2, "feat-x", {"_piid": "iid-1"}))
+check("收得到", m._read_prototype(wd, "feat-x") == (OK_HTML, ""))
 
 for f in fails:
     print("  ✗", f)
