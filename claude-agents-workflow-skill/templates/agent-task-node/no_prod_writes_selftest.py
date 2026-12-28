@@ -104,6 +104,7 @@ os.makedirs(os.path.join(WORK, ".git"), exist_ok=True)
 m._ensure_checkout = lambda p: WORK
 HOME = tempfile.mkdtemp(prefix="no-prod-writes-home-")
 open(os.path.join(HOME, ".claude.json"), "w").write("{}")
+os.environ["CONSOLE_DIR"] = os.path.join(HOME, "console")   # uiux 收 prototype 的地方
 os.environ["HOME"] = HOME                                   # _ensure_claude_config 不碰真的 ~/.claude.json
 _real_subprocess = m.subprocess
 
@@ -139,7 +140,9 @@ NODES = [
                                             "prompt": "實作一個功能,必須實跑確認"})),
     ("SA", lambda: m.run_claude_generic({"prompt": "寫 SRS,必須實跑確認", "_node": "sa"})),
     ("SD", lambda: m.run_claude_generic({"prompt": "寫 SDD", "_node": "sd"})),
-    ("uiux", lambda: m.run_claude_generic({"prompt": "寫 UIUX", "_node": "uiux"})),
+    # 真的 uiux 一定有實例編號與功能代號;少了它們,這一關在叫 AI 之前就停(uiux_gate)。
+    ("uiux", lambda: m.run_claude_generic({"prompt": "寫 UIUX", "_node": "uiux", "_piid": "p6i",
+                                           "data": {"slug": "no-prod-writes"}})),
     ("pm-review", lambda: m.run_claude("pm-review", {})),
     ("root-cause", lambda: m.run_claude("root-cause", {})),
     ("test:testcases", lambda: m._gen_testcases({"srs": "AC-1 按下啟動要落在表單"})),
