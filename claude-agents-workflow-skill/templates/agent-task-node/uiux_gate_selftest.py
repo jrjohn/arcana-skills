@@ -232,13 +232,15 @@ else:
         "手指點不到的小按鈕": (LAY, ugly('data-id="btn_m1"', 'style="height:24px" data-id="btn_m1"'), "只有 24px 高"),
         "亮錯分頁": (LAY, ugly(' aria-current="page"', "").replace('data-id="btn_t2"', 'aria-current="page" data-id="btn_t2"'), "這頁是「首頁」"),
         "用「可以左右滑」躲檢查": (LAY, ugly('class="r" id="row"', 'class="r" id="row" data-part="hscroll" style="justify-content:flex-start"'), "其實不能滑"),
+        "標籤列真的可以左右滑,可以": (LAY, ugly('<p id="long">', '<div data-part="hscroll" style="display:flex;overflow-x:auto"><span style="flex:none;width:300px">一</span><span style="flex:none;width:300px">二</span></div><p id="long">'), ""),
+        "要左右捲才看得完,又沒有標": (LAY, ugly('<p id="long">', '<div style="display:flex;overflow-x:auto"><span style="flex:none;width:300px">一</span><span style="flex:none;width:300px">二</span></div><p id="long">'), "要左右捲才看得完"),
         "用「格狀」躲檢查": (LAY, ugly("<ul>", '<ul data-part="grid">'), "其實不是"),
         "小視窗沒標遮罩": (LAY, ugly(' data-part="overlay"', ""), "量不到"),
         "文件有清單,一個都量不到": (LAY, re.sub(r"<(/?)(ul|li)>", r"<\1div>", PRETTY), "一個都量不到"),
         "畫面沒有填滿": (LAY, ugly("height:100vh", "height:80vh"), "沒有剛好填滿")}
     cases.update(lay)
     only = os.environ.get("ONLY")                                # 改到一半先跑幾個;這樣跑一定不算過
-    if only: cases = {k: v for k, v in cases.items() if k in {"好的", "多種結果都對", "排版都對"} | set(only.split(","))}
+    if only: cases = {k: v for k, v in cases.items() if k in {"好的", "多種結果都對", "排版都對"} | set(only.split("|"))}
     with ThreadPoolExecutor(3) as pool:
         got = dict(zip(cases, pool.map(lambda c: g.click_through(c[0], c[1]), cases.values())))
     check("好的會過,每個畫面一張圖", got["好的"][0] == [] and set(got["好的"][1]) == {A, B}, got["好的"][0])
@@ -252,4 +254,4 @@ else:
         else: check(name, got[name][0] == [], got[name][0])
 
 shutil.rmtree(T, ignore_errors=True)
-print("\n%d 過,%d 沒過" % (ok, fail)); sys.exit(1 if fail or ok < (94 if browser else 60) or os.environ.get("ONLY") else 0)
+print("\n%d 過,%d 沒過" % (ok, fail)); sys.exit(1 if fail or ok < (96 if browser else 60) or os.environ.get("ONLY") else 0)
