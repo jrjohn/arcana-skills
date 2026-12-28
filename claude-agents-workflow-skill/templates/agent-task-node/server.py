@@ -5498,7 +5498,8 @@ def _run_uiux(prompt, schema, payload):
         html, why = _read_prototype(workdir, slug)
         problems, shots = uiux_gate.doc_problems(out) + ([why] if why else []), {}
         if not problems:
-            problems, shots, out["layoutChecked"] = uiux_gate.click_through(out, html, layout)
+            problems, shots, counts = uiux_gate.click_through(out, html, layout)
+            out["layoutChecked"] = uiux_gate.layout_report(layout, counts)
         if not problems:
             uiux_gate.save(store, {k: v for k, v in out.items() if not k.startswith("_")}, _redact_secrets(html), shots)
             print("[agent-task-node] uiux %s:%d 個畫面都打得開、按鈕都點過,截圖 %d 張"

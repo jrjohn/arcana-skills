@@ -81,7 +81,27 @@ def layout_settings(raw=None):
     if not text(tab) or not text(left):
         return None, "uiuxLayout.tab 要寫分頁名稱、left 要寫為什麼可以靠左,都不能空"
     names = {**LAYOUT_NAMES, **names}
-    return {"names": names, "tab": tab, "left": {names["hscroll"]: "可以左右滑的一排", **left}, "dialogAtBottom": raw.get("dialogAtBottom", False)}, ""
+    return {"names": names, "tab": tab, "left": {names["hscroll"]: "可以左右滑的一排", **left}, "dialogAtBottom": raw.get("dialogAtBottom", False), "raw": raw}, ""
+
+
+# 每一項靠哪幾個名稱才量得到。專案把它改成誰都不會中,那一項就等於關掉,要講出來。
+LAYOUT_NEEDS = {"list": ("listItem", "listBox"), "message": ("message",), "current": ("tabs", "nav"), "dialog": ("overlay", "dialog"), "float": ("scroll",)}
+
+
+def layout_report(settings, counts):
+    """寫進文件的那一份:每一項量了幾個、沒量的是為什麼、專案自己改了什麼。"""
+    raw, names, out = settings["raw"], settings["names"], []
+    mine = raw.get("names") or {}
+    for k, label in LAYOUT_LABEL.items():
+        off = [n for n in LAYOUT_NEEDS.get(k, ()) if n in mine and NOTHING in mine[n]]
+        changed = [n for n in LAYOUT_NEEDS.get(k, ()) if n in mine]
+        out.append([label, "**專案設定關掉了**(%s)" % "、".join(off) if off else str(counts[k]) if counts.get(k)
+                    else "**沒有檢查:專案改過名稱,一個都沒有中**(%s)" % "、".join(changed) if changed else "沒有檢查(畫面上沒有這種東西)"])
+    out.append(["清單分隔線", "有設定" if NOTHING not in names["listLine"] else "**專案設定關掉了**" if "listLine" in mine else "沒有檢查(專案沒有設定 listLine)"])
+    if not settings["dialogAtBottom"]:
+        out.append(["手機小視窗貼齊下面", "沒有檢查(專案沒有設定 dialogAtBottom)"])
+    out += [["專案自己的設定 %s.%s" % (k, n), "`%s`" % v] for k in ("names", "tab", "left") for n, v in sorted((raw.get(k) or {}).items())]
+    return out
 
 
 def layout_gaps(spec, counts):
@@ -316,9 +336,8 @@ def screens_markdown(spec):
             out += [_row(b["id"], o["case"], _where(o.get("to"), ""), o["shows"], "![%s](images/%s/%s--%s--%s.png)" % (
                 o["case"], spec["device"], s["id"], b["id"], o["case"])) for b, o in others]
         out += ["", "**UI 原型參考**:", "", "![%s](images/%s/%s.png)" % (s["id"], spec["device"], s["id"]), ""]
-    if isinstance(spec.get("layoutChecked"), dict):
-        out += ["### 排版檢查", "", "| 項目 | 量了幾個 |", "|---|---|"]
-        out += [_row(label, spec["layoutChecked"].get(k) or "沒有檢查(畫面上沒有這種東西)") for k, label in LAYOUT_LABEL.items()] + [""]
+    if spec.get("layoutChecked"):
+        out += ["### 排版檢查", "", "| 項目 | 結果 |", "|---|---|"] + [_row(*r) for r in spec["layoutChecked"]] + [""]
     return "\n".join(out)
 
 
