@@ -5356,6 +5356,15 @@ def _spec_trace_check(workdir, slug):
     return _redact_secrets((r.stdout or r.stderr or "").strip()[-1500:]) or "spec-trace.py 結束碼 %s,沒有說原因" % r.returncode
 
 
+def _write_documents(workdir, slug, payload):
+    """寫程式關交件前放文件。回傳 (寫出的檔, 畫面的檔, 畫面缺什麼, 規格對照哪裡不對)。開輪前彩排叫的也是這一個。"""
+    files = write_specs(workdir, slug, payload) + write_review_artifacts(workdir, slug, payload)
+    ui_files, ui_why = _place_uiux(workdir, slug, payload)       # 再放一次:寫程式時被改掉的換回來
+    # 一定排在最後:上一行會整份重寫 SRS.md,先補的追蹤欄會被蓋掉(2026-12-29 arcana-im #28,CI 因此紅)。
+    files += _write_test_cases(workdir, slug)
+    return files, ui_files, ui_why, _spec_trace_check(workdir, slug)
+
+
 def _tc_brief(payload, how):
     """這張單的測試案例清單,放進提示。沒有就是空字串。"""
     srs = _spec_text("srs", payload, _pv(payload, "srs", None) or _obj(_pv(payload, "design", None)).get("srs"))
@@ -7122,11 +7131,7 @@ def implement_flow(payload):
         # 沒有 PR、Test 的 4 條功能斷言全部沒東西可測,PM 只能判 HOLD。
         print("[agent-task-node] selftest-gate: %s" % selftest_status)
 
-        spec_files = write_specs(workdir, slug, payload) + write_review_artifacts(workdir, slug, payload)
-        ui_files, ui_why = _place_uiux(workdir, slug, payload)   # 再放一次:寫程式時被改掉的換回來
-        # 一定排在最後:上一行會整份重寫 SRS.md,先補的追蹤欄會被蓋掉(2026-12-29 arcana-im #28,CI 因此紅)。
-        spec_files += _write_test_cases(workdir, slug)
-        trace_why = _spec_trace_check(workdir, slug)
+        spec_files, ui_files, ui_why, trace_why = _write_documents(workdir, slug, payload)
         if spec_files:
             # 同一個名字,同一個錯。這行比上面那行更早存在,只是排在後面 ——
             # 前面先炸,它就永遠沒機會執行,於是這顆地雷躺著沒被踩到。
