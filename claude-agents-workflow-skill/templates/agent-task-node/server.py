@@ -9777,7 +9777,8 @@ def _bare_source(src):
     src = re.sub(r'"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"', '""', src)
     src = re.sub(r"/\*[\s\S]*?\*/|//[^\n]*", "", src)
     src = re.sub(r"(@\w+(?:\.\w+)*)\((?:[^(){}]|\([^(){}]*\))*\)", r"\1", src)        # 註解的參數不會執行
-    return re.sub(r"\s*\n\s*", "\n", re.sub(r"[^\S\n]+", " ", src))                   # 連續空白縮成一個,不然下面會很慢
+    # 分號就是換行:寫在同一行的下一個宣告,也要自己被看過。連續空白縮成一個,不然下面會很慢。
+    return re.sub(r"\s*\n\s*", "\n", re.sub(r"[^\S\n]+", " ", src.replace(";", "\n")))
 
 
 _DECL_HEAD = r"(?:@\w+(?:\.\w+)*\s+)*(?:(?:public|internal|private|fileprivate|package|open|sealed|fun|indirect)\s+)*"
@@ -9804,7 +9805,7 @@ def _kotlin_only_signatures(src):
     if "=" in re.sub(r"(?m)^\s*typealias\s[^\n]*", "", t) or re.search(r"\b(class|object|init|by)\b", t):
         return False
     return "interface" in t and _only_declarations(t, [(_KT_INTERFACE, lambda b: True)],
-                                              r"(package|import|typealias)\s.*|" + _DECL_HEAD + r"interface\s+\w+(\s*[<:].*)?")
+                                              r"(package|import|typealias)\s[^{}]*|" + _DECL_HEAD + r"interface\s+\w+(\s*[<:][^{}=]*)?")
 
 
 def _swift_only_signatures(src):
@@ -9813,11 +9814,11 @@ def _swift_only_signatures(src):
     if "=" in re.sub(r"(?m)^\s*(?:public\s+)?typealias\s[^\n]*", "", t):
         return False
     t = re.sub(r"\{\s*(?:(?:mutating|nonmutating|get|set|async|throws)\s*)+\}", "", t)          # 協定裡的 { get set }
-    lines = lambda pat: lambda b: all(re.fullmatch(pat, x.strip()) for x in re.split(r"[\n;]", b) if x.strip())
+    lines = lambda pat: lambda b: all(re.fullmatch(pat, x.strip()) for x in b.split("\n") if x.strip())
     return bool(re.search(r"\b(protocol|struct|enum)\s", t)) and _only_declarations(t, [
         (r"protocol\s+\w+[^{};=]*", lambda b: True),
         (r"struct\s+\w+[^{};=]*", lines(r"(?:(?:public|internal|private)\s+)?(?:let|var)\s+\w+\s*:\s*[\w\[\]<>?:., ]+")),
-        (r"enum\s+\w+[^{};=]*", lines(r"case\s+\w+(?:\s*,\s*\w+)*"))], r"import\s+[\w.]+|(?:public\s+)?typealias\s.*")
+        (r"enum\s+\w+[^{};=]*", lines(r"case\s+\w+(?:\s*,\s*\w+)*"))], r"import\s+[\w.]+|(?:public\s+)?typealias\s[^{}]*")
 
 
 _ONLY_SIGNATURES = {".java": _java_only_signatures, ".kt": _kotlin_only_signatures, ".swift": _swift_only_signatures}
