@@ -9773,12 +9773,62 @@ def _java_only_signatures(src):
     return all(re.search(r"(?<!@)\binterface\s+\w[^;{}]*$", t[:m.start()]) for m in re.finditer(r"\{", t))
 
 
+def _bare_source(src):
+    src = re.sub(r'"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"', '""', src)
+    src = re.sub(r"/\*[\s\S]*?\*/|//[^\n]*", "", src)
+    src = re.sub(r"(@\w+(?:\.\w+)*)\((?:[^(){}]|\([^(){}]*\))*\)", r"\1", src)        # 註解的參數不會執行
+    return re.sub(r"\s*\n\s*", "\n", re.sub(r"[^\S\n]+", " ", src))                   # 連續空白縮成一個,不然下面會很慢
+
+
+_DECL_HEAD = r"(?:@\w+(?:\.\w+)*\s+)*(?:(?:public|internal|private|fileprivate|package|open|sealed|fun|indirect)\s+)*"
+
+
+# 介面名字到「{」之間只能有泛型、父介面、where。介面可以沒有大括號,跨到下一個宣告就會把別人的大括號當成自己的。
+_KT_INTERFACE = r"interface\s+\w+\s*(?:[<:]|where\b)?(?:(?!\b(?:fun|val|var|interface|typealias|package|import)\b)[\w.<>?,:&*\s@])*"
+
+
+def _only_declarations(t, kinds, allowed_left):
+    """把「裡面沒有程式的宣告」一個個拿掉,最裡面的先拿;剩下的只能是 import 這一類。"""
+    while True:
+        new = t
+        for head, body_ok in kinds:
+            new = re.sub(_DECL_HEAD + head + r"\{([^{}]*)\}", lambda m: "" if body_ok(m.group(1)) else m.group(0), new)
+        if new == t:
+            return all(re.fullmatch(allowed_left, ln.strip()) for ln in t.splitlines() if ln.strip())
+        t = new
+
+
+def _kotlin_only_signatures(src):
+    """Kotlin 只放過 interface。預設值、class、object 都會產生程式,要量。"""
+    t = _bare_source(src)
+    if "=" in re.sub(r"(?m)^\s*typealias\s[^\n]*", "", t) or re.search(r"\b(class|object|init|by)\b", t):
+        return False
+    return "interface" in t and _only_declarations(t, [(_KT_INTERFACE, lambda b: True)],
+                                              r"(package|import|typealias)\s.*|" + _DECL_HEAD + r"interface\s+\w+(\s*[<:].*)?")
+
+
+def _swift_only_signatures(src):
+    """Swift 放過 protocol、只有欄位的 struct、只有選項的 enum:真的報告裡都沒有它們(2026-12-29 量過)。"""
+    t = _bare_source(src)
+    if "=" in re.sub(r"(?m)^\s*(?:public\s+)?typealias\s[^\n]*", "", t):
+        return False
+    t = re.sub(r"\{\s*(?:(?:mutating|nonmutating|get|set|async|throws)\s*)+\}", "", t)          # 協定裡的 { get set }
+    lines = lambda pat: lambda b: all(re.fullmatch(pat, x.strip()) for x in re.split(r"[\n;]", b) if x.strip())
+    return bool(re.search(r"\b(protocol|struct|enum)\s", t)) and _only_declarations(t, [
+        (r"protocol\s+\w+[^{};=]*", lambda b: True),
+        (r"struct\s+\w+[^{};=]*", lines(r"(?:(?:public|internal|private)\s+)?(?:let|var)\s+\w+\s*:\s*[\w\[\]<>?:., ]+")),
+        (r"enum\s+\w+[^{};=]*", lines(r"case\s+\w+(?:\s*,\s*\w+)*"))], r"import\s+[\w.]+|(?:public\s+)?typealias\s.*")
+
+
+_ONLY_SIGNATURES = {".java": _java_only_signatures, ".kt": _kotlin_only_signatures, ".swift": _swift_only_signatures}
+
+
 def _needs_measuring(diff, files, root=None):
     """覆蓋率報告裡找不到的檔 → 其中真的有程式要量的。
 
     Rust 只有宣告的檔(mod、struct、trait 的簽名)本來就不會出現在報告裡;有函式內容卻不在 = 沒人量它。
-    Java 的介面也一樣(2026-12-29 arcana-im #28 被誤判);要看整個檔,只看改動分不出是不是在方法裡面。
-    別的語言分不出來,一律當成要量。"""
+    Java、Kotlin、Swift 的介面也一樣(2026-12-29 arcana-im #28 被誤判);要看整個檔,只看改動分不出是不是在方法裡面。
+    別的語言沒有量過,一律當成要量。"""
     text, cur = {}, None
     for ln in (diff or "").splitlines():
         if ln.startswith("+++ "):
@@ -9789,10 +9839,11 @@ def _needs_measuring(diff, files, root=None):
     def real(p):
         if p.endswith("/build.rs"):                                # 編譯時才跑,工具量不到
             return False
-        if p.endswith(".java") and root:
+        only = _ONLY_SIGNATURES.get(os.path.splitext(p)[1])
+        if only and root:
             try:
                 with open(os.path.join(root, p), encoding="utf-8") as f:
-                    if _java_only_signatures(f.read()):
+                    if only(f.read()):
                         return False
             except (OSError, ValueError):
                 pass                                               # 讀不到 = 不知道 → 當成要量

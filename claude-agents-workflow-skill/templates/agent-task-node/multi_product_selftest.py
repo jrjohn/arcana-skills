@@ -9,7 +9,7 @@
   F 合併:檢查少一條不合
 所有外部指令都是假的;沒列到的指令一律當場失敗,不放行。SERVER_PY 可指向改之前的 server.py(應該紅)。
 """
-import importlib.util, json, os, sys, tempfile, types
+import importlib.util, json, os, sys, tempfile, types, random
 D = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, D); os.environ.setdefault("STUB", "")
 spec = importlib.util.spec_from_file_location("atn", os.environ.get("SERVER_PY", os.path.join(D, "server.py")))
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
@@ -167,6 +167,35 @@ check("壞例子要紅:Java 有東西可以量的 → 照樣要量", lambda: all
     "interface A { void x(); }\nclass B { void y() { run(); } }", "enum A { X, Y }", "record A(int x) { }", "@interface A { String value(); }")))
 check("壞例子要紅:檔名像介面,其實是 class → 照樣要量", lambda: java("/** interface UserService { } */\npublic class UserService { String s = \"interface X {\"; void go() { run(); } }", name="UserService.java") == ["UserService.java"])
 check("壞例子要紅:Java 檔讀不到 → 當成要量", lambda: java("interface A { }", on_disk=False) == ["A.java"])
+# Kotlin / Swift:2026-12-29 每一個都真的編譯過、對過真的覆蓋率報告(Kover、JaCoCo、llvm-cov)。
+# 好 = 報告裡沒有它或 0 行;壞 = 報告裡有程式。
+free = lambda ext, src: java(src, name="A" + ext) == []
+KT_GOOD = ["interface A {\n  val n: Int\n  suspend fun f(id: String): String?\n}", "sealed interface S", "fun interface C { fun on(x: Int) }",
+           "interface D {\n  @Q(\"SELECT { = }\", on = 2)\n  fun one(id: String): String\n}",
+           "sealed interface B<T : Any, K> :\n    Comparable<B<T, K>>,\n    java.io.Serializable where K : CharSequence {\n  val s: Int\n  interface P\n  interface Q { fun q() }\n}"]
+KT_BAD = ["interface A {\n  fun f(): String = \"x\"\n}", "interface A { fun f(n: Int = 20): Int }", "interface A\ndata class D(val x: Int)", "enum class K { A, B }",
+          "sealed interface E {\n  data object C : E\n}", "interface M\nfun go() { run() }", "interface M\nfun String.x(): Int { return 1 }",
+          "interface M\nval x: Int get() { return 1 }", "interface M\ninterface N : M\nsealed interface O<T : Any> : M, N\nfun go() { run() }",
+          "interface M {\n  interface I\n  fun go() { run() }\n}", "interface W<T> where T : Comparable<T>\nfun <T> go(t: T) { run() }", "interface M\n@Composable\nprivate fun P() { run() }"]
+SW_GOOD = ["import Foundation\n@MainActor\npublic protocol A: Sendable where Self: AnyObject {\n  init(x: Int)\n  subscript(i: Int) -> Int { get set }\n  var n: String { get async throws }\n}",
+           "struct D: Codable {\n  let id: String\n  var note: String?\n}", "enum K: String, CaseIterable { case a, b }"]
+SW_BAD = ["protocol G { func n() }\nextension G { func h() { run() } }", "protocol G { func n() }\nlet s = [1].map { $0 }", "struct C { var l = 10 }", "struct C { var x: Int { 1 } }",
+          "protocol C { func f() }\nstruct D: C { func f() {} }", "enum K { case a\n var t: Int { 1 } }", "struct V { @State var x: Int }", "func go() { run() }"]
+check("Kotlin 只有介面 → 不擋", lambda: all(free(".kt", "package a\nimport b.c\n" + x) for x in KT_GOOD))
+for x in KT_BAD: check("壞例子要紅:Kotlin %r" % x[:44], lambda x=x: not free(".kt", "package a\n" + x))
+check("Swift 只有 protocol、欄位、選項 → 不擋", lambda: all(free(".swift", x) for x in SW_GOOD))
+for x in SW_BAD: check("壞例子要紅:Swift %r" % x[:44], lambda x=x: not free(".swift", x))
+def mixed():   # 好壞片段隨機混排:只要混進一段有程式的,就一定要量
+    rnd = random.Random(165)
+    for _ in range(4000):
+        for ext, good, bad_ in ((".kt", KT_GOOD, KT_BAD), (".swift", SW_GOOD, SW_BAD)):
+            a = [x.replace("import Foundation\n", "") for x in rnd.choices(good, k=rnd.randint(1, 4))]
+            a.insert(rnd.randint(0, len(a)), rnd.choice(bad_))
+            if m._ONLY_SIGNATURES[ext]("\n".join(a)): return False
+    return True
+check("好壞混排 8000 次,沒有放過任何有程式的檔", mixed)
+check("C# 沒有量過 → 一律要量", lambda: not free(".cs", "interface IA { void Go(); }"))
+check("Kotlin / Swift 檔讀不到 → 當成要量", lambda: java("interface A", on_disk=False, name="A.kt") == ["A.kt"] and java("protocol A {}", on_disk=False, name="A.swift") == ["A.swift"])
 DIFF = _d
 # 一個 repo 兩個服務:各自要過,不能互相掩護。
 TWO = json.loads(json.dumps(BASE))
