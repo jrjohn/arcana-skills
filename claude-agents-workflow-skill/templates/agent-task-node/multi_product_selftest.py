@@ -62,6 +62,7 @@ m._base_profile = lambda repo, base: json.loads(json.dumps(BASE))
 m._pr_url_and_branch = lambda p, recover=False: ("https://github.com/%s/pull/1" % IM, "feat/x")
 m._ensure_checkout = lambda p: (_ for _ in ()).throw(AssertionError("不該用共用的 checkout"))
 m._fold_doc_trace = lambda rep, p, g: rep
+REAL_STATUS = m._post_commit_status
 m._post_commit_status = lambda *a: None
 m._pr_ci = lambda *a, **k: {"verdict": "green"}
 def boom(*a, **k): raise AssertionError("碰到了 AI-BPM 的測試路線")
@@ -234,5 +235,22 @@ def gh(checks):
     return f
 res = m.server_merge("https://github.com/%s/pull/1" % IM, {"ready": True, "sha": sha}, gh=gh([{"context": "別的", "state": "success"}]))
 check("別的檢查綠、ci/im 沒回報 → 不合", res["merged"] is False and "ci/im" in res["reason"])
+DIFF, CASES = "", []
+print("燈上的字:照實寫,不改判定")
+def light(**rep):
+    said = []
+    def gh(cmd, **k):
+        said.extend(x[12:] for x in cmd if x.startswith("description="))
+        return R(0, "abc123")
+    m.subprocess.run = gh
+    REAL_STATUS(IM, "feat/x", {"mode": "service", "passed": 3, "total": 3, "prBackendTested": True, "featureTests": True, "changedCode": [], **rep})
+    return said[0]
+check("服務型、畫面都走過 → 說走過,不說漏測", lambda: light(uiWalked=True) == "3/3 testcases, screens walked")
+check("服務型、沒有畫面 → 不提畫面", lambda: light(uiWalked=None) == "3/3 testcases")
+check("服務型、畫面沒走成 → 說沒走成", lambda: "screens not walked" in light(uiWalked=False))
+check("新功能的驗證沒過 → 說得出原因", lambda: "new-feature check failed" in light(featureTests=False))
+check("還沒跑到那一步 → 不說成沒過", lambda: "stopped before" in light(featureTests=False, changedCode=None))
+check("AI-BPM 自己沒跑情境 → 照樣說", lambda: "no scenario walk" in light(mode=None))
+check("真的跑一次:沒有畫面的功能,回報是 None", lambda: world()["uiWalked"] is None)
 m.subprocess.run = real_run
 print("\n  通過 %d,失敗 %d" % (ok, fail)); sys.exit(1 if fail else 0)
