@@ -188,6 +188,27 @@ check("自動產生需求追蹤矩陣", "需求追蹤矩陣 (RTM)" in sm and "RE
 check("章節順序:需求在非功能之前",
       sm.index("## 2. 需求項目") < sm.index("## 4. 非功能需求"))
 
+print("\n════ J. 文件是給人看的:不印 json,標題用中文 ════")
+# 2026-12-29 arcana-im 第 14 輪的 UIUX.md:九塊 json、標題是 hierarchy / a11y / layoutChecked。
+ROWS = [["按鈕置中", "過"], ["同一排一樣高", "沒有檢查(畫面上|沒有這種東西)"]]
+UI = {"handoff": "H", "hierarchy": "A", "layout": "B", "interactions": "C", "states": "D", "a11y": "E", "components": "F",
+      "layoutChecked": ROWS}
+um = m._spec_markdown("uiuxSpec", "x", UI)
+check("章節標題沒有英文代號", not re.findall(r"(?m)^#+ (?:\d+\. )?[A-Za-z]\w*$", um))
+check("一列列的資料是表格,直線有跳脫", "| 項目 | 結果 |" in um and "| 按鈕置中 | 過 |" in um and r"畫面上\|沒有" in um)
+odd = m._spec_markdown("srs", "x", {"a": [{"k": 1, "z": ["甲", "乙"]}, {"k": True}], "b": [["長"], ["短", "x"]], "c": 7, "d": [{"k": None}],
+                                    "requirements": [{"id": "R1", "name": "N", "extra": {"p": ["丙"]}}]})
+check("再奇怪的形狀也不印 json", not re.search(r'```|\["|\{"|\[\[', odd))
+check("奇怪的形狀內容都還在", all(x in odd for x in ("甲", "乙", "丙", "長", "短", "7", "是")))
+# 整份 UIUX.md:有畫面清單時,排版檢查由「畫面設計」那一節印,只能有一次。
+SCREENS = {"device": "phone", "screens": [{"id": "SCR-A-001-x", "name": "登入", "description": "d", "elements": [], "buttons": []}]}
+keep, dj = (m._uiux_store, m.uiux_gate.load), tempfile.mkdtemp()
+m._uiux_store, m.uiux_gate.load = lambda p: dj, lambda s: {**UI, **SCREENS}
+m.write_specs(dj, "x", {"_piid": "p", "design": {"uiuxSpec": UI}})
+m._uiux_store, m.uiux_gate.load = keep
+whole = open(os.path.join(dj, "docs/specs/x/UIUX.md"), encoding="utf-8").read()
+check("整份 UIUX.md:排版檢查剛好一次,沒有 json", whole.count("按鈕置中") == 1 and "```json" not in whole and "SCR-A-001-x" in whole)
+
 print("\n════ H2. 沒有結構化需求時,不得畫出空的 RTM ════")
 # 一張空的追蹤矩陣比沒有更糟:它讓可追溯性看起來已經處理過了。
 old_shape = {"problem": "P", "requirements": ["R1 純字串", "R2 純字串"],

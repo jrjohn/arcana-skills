@@ -6001,6 +6001,13 @@ SPEC_SECTIONS = {
     "files":        "影響的檔案",
     "steps":        "實作步驟",
     "handoff":      "交接摘要",
+    "hierarchy":    "資訊層次",
+    "layout":       "版面",
+    "interactions": "互動",
+    "states":       "畫面狀態",
+    "a11y":         "無障礙",
+    "components":   "元件",
+    "layoutChecked":"排版檢查",
 }
 
 # 節點的內部簿記 —— 是資料,不是規格。放進附錄並標明來歷,
@@ -6052,6 +6059,22 @@ REQ_FIELDS = [("id", "ID"), ("name", "名稱"), ("description", "描述"),
               ("related", "相關需求"), ("sddTrace", "SDD 追蹤")]
 
 
+def _md_inline(v):
+    """放進一格或一行裡的文字。文件是給人看的,不印 json。"""
+    if isinstance(v, dict):
+        return ";".join("%s:%s" % (COLUMN_LABELS.get(k, k), _md_inline(x)) for k, x in v.items())
+    if isinstance(v, (list, tuple)):
+        return "、".join(_md_inline(x) for x in v)
+    if v is None or v == "":
+        return "—"
+    return {True: "是", False: "否"}[v] if isinstance(v, bool) else str(v)
+
+
+def _md_table(head, rows):
+    cell = lambda v: re.sub(r"\s*\n\s*", "<br>", _md_inline(v).strip()).replace("|", "\\|")
+    return "\n".join("| %s |" % " | ".join(cell(c) for c in x) for x in [head, ["---"] * len(head), *rows])
+
+
 def _req_blocks(items, level=3):
     """每條需求:標題 + 屬性表 + 接受標準。
 
@@ -6074,9 +6097,7 @@ def _req_blocks(items, level=3):
         for k, v in r.items():
             if k in shown or k == "acceptance" or v in (None, "", []):
                 continue
-            if isinstance(v, (dict, list)):
-                v = json.dumps(v, ensure_ascii=False)
-            out.append("| **%s** | %s |" % (k, v))
+            out.append("| **%s** | %s |" % (k, _md_inline(v)))
         out.append("")
         acc = r.get("acceptance") or []
         if isinstance(acc, str):
@@ -6092,9 +6113,8 @@ def _req_blocks(items, level=3):
 def _spec_md_block(value, level=3):
     """把一個欄位的值轉成 Markdown 段落。
 
-    只認得三種形狀,因為 SA / SD 的真實產出就是這三種(2026-08-28 量過:
-    `problem`/`approach` 是 str,`requirements`/`acceptance`/`edgeCases`/`files`/`steps`
-    是 list[str])。其餘形狀退回 JSON 圍欄 —— **退回,不是丟掉**。
+    文字照印,一串文字用清單,一列列的資料用表格。**不印 json**(2026-12-29:arcana-im 的
+    UIUX.md 把排版檢查印成九塊 json,沒有人看得懂)。認不得的形狀也要印出來,不可以丟掉。
     """
     if value is None or value == "":
         return "_(無)_"
@@ -6104,12 +6124,10 @@ def _spec_md_block(value, level=3):
         return _req_blocks(value, level)
     if isinstance(value, list) and _uniform_dict_list(value):
         keys = _uniform_dict_list(value)
-        head = [COLUMN_LABELS.get(k, k) for k in keys]
-        rows = ["| %s |" % " | ".join(head), "|%s|" % "|".join(["---"] * len(keys))]
-        for x in value:
-            rows.append("| %s |" % " | ".join(
-                str(x.get(k, "")).replace("\n", " ") for k in keys))
-        return "\n".join(rows)
+        return _md_table([COLUMN_LABELS.get(k, k) for k in keys], [[x[k] for k in keys] for x in value])
+    if isinstance(value, list) and value and all(isinstance(x, (list, tuple)) and len(x) == len(value[0]) > 1 for x in value):
+        n = len(value[0])
+        return _md_table(["項目", "結果"] if n == 2 else ["第 %d 欄" % i for i in range(1, n + 1)], value)
     if isinstance(value, list):
         out = []
         for item in value:
@@ -6119,8 +6137,7 @@ def _spec_md_block(value, level=3):
                 out.append("- " + lines[0])
                 out.extend("  " + l for l in lines[1:])
             else:
-                out.append("- ```json\n  %s\n  ```"
-                           % json.dumps(item, ensure_ascii=False))
+                out.append("- " + _md_inline(item).replace("\n", "\n  "))
         return "\n".join(out)
     if isinstance(value, dict):
         out = []
@@ -6130,7 +6147,7 @@ def _spec_md_block(value, level=3):
             out.append(_spec_md_block(v, level + 1))
             out.append("")
         return "\n".join(out).strip()
-    return "```json\n%s\n```" % json.dumps(value, ensure_ascii=False, indent=2)
+    return _md_inline(value)
 
 
 def _spec_markdown(kind, slug, value):
@@ -6344,7 +6361,8 @@ def write_specs(workdir, slug, payload):
         # `_pv` 的 docstring 早就寫出這個差異,而全檔 29 處用了它,唯獨這裡沒有。
         raw = _pv(payload, key, None)
         if key == "uiuxSpec" and ui:
-            raw = {k: v for k, v in ui.items() if k not in uiux_gate.SCHEMA}
+            # 排版檢查由下面的「畫面設計」印,這裡不重複。
+            raw = {k: v for k, v in ui.items() if k not in uiux_gate.SCHEMA and k != "layoutChecked"}
         # 空值判斷要在渲染**之前** —— 渲染器對 None 也會產出一份有標題的空殼,
         # 而一份空的 SDD 比沒有 SDD 更糟:它讓覆蓋率的分母看起來有東西。
         if raw in (None, "", {}, []):
@@ -6406,7 +6424,7 @@ def _obj(v):
 
 
 def _md_cell(v):
-    t = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+    t = v if isinstance(v, str) else _md_inline(v)
     return re.sub(r"\s+", " ", t).replace("|", "\\|").strip()
 
 
@@ -8568,10 +8586,16 @@ def _post_commit_status(repo, branch, rep):
             caveats.append("gates missing from runner")
         if not rep.get("prBackendTested") and rep.get("prBackendApplicable"):
             caveats.append("deployed backend, not the PR's")
-        if not rep.get("scenarioRan"):
+        service = rep.get("mode") == "service"
+        if service:                                    # 服務型產品沒有情境庫;它的畫面是照文件一顆一顆點的
+            if rep.get("uiWalked") is False:
+                caveats.append("screens not walked as documented")
+        elif not rep.get("scenarioRan"):
             caveats.append("no scenario walk")
         if not rep.get("featureTests"):
-            caveats.append("regression only")
+            caveats.append("only existing tests ran" if not service else
+                           "stopped before the new-feature check" if rep.get("changedCode") is None else
+                           "new-feature check failed")
         # The PR's own build, in the line a human reads first. "notRun" is named rather than
         # omitted: an omitted caveat reads as a caveat that does not apply.
         _civ = (rep.get("prCi") or {}).get("verdict")
@@ -8581,7 +8605,8 @@ def _post_commit_status(repo, branch, rep):
             caveats.append("PR build not reported")
         elif _civ == "notAwaited":
             caveats.append("PR build not awaited (already red)")
-        desc = "%s/%s testcases" % (rep.get("passed", 0), rep.get("total", 0))
+        desc = "%s/%s testcases%s" % (rep.get("passed", 0), rep.get("total", 0),
+                                      ", screens walked" if service and rep.get("uiWalked") else "")
         if caveats:
             desc += " — unverified: " + ", ".join(caveats)
         subprocess.run(
@@ -9900,7 +9925,7 @@ def _service_test_flow(payload, repo, branch, base, svc):
     怎麼測由 base 說了算:compose 檔與 `protected` 列的檔一律換回主線版本,PR 不能把自己的考卷改簡單。
     回傳與 test_flow 同一個形狀;Sonar 由這個產品自己的 CI 跑(ci.expected 會等它)。"""
     def stop(reason, field):
-        return {"allPass": False, "total": 0, "passed": 0, "disposition": "escalate", "reason": reason,
+        return {"mode": "service", "allPass": False, "total": 0, "passed": 0, "disposition": "escalate", "reason": reason,
                 "blockingReasons": [{"gate": "test", "field": field, "value": reason[:300]}]}
     if not branch:
         return stop("沒有 PR 分支,沒有東西可測", "prBranchUnknown")
@@ -10007,6 +10032,8 @@ def _service_test_flow(payload, repo, branch, base, svc):
                "coverage": cov, "archQube": aq, "testcasesSource": "repo", "changedCode": sorted(added),
                "newCodeCoverage": new_cov, "newCodeNotMeasured": unmeasured, "passedCases": sorted(passed_cases),
                "scenarioRan": False, "prBackendTested": True, "prBackendApplicable": True,
+               # 只給人看:None = 這個功能沒有畫面。擋不擋看 blockingReasons。
+               "uiWalked": (not any(g == "uiWalk" for g, _ in why)) if ui_spec else None,
                "isolated": "agent-dind", "protectedRestored": changed,
                "sonar": {"applicable": False, "reason": "由這個產品自己的 CI 跑,見 prCi"},
                "blockingReasons": [{"gate": g, "field": g, "value": v} for g, v in why]}
