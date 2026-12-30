@@ -133,6 +133,19 @@ def every(src):
         real, m.os.chmod = os.chmod, lambda *a, **k: None
         try: real(V, 0o777); out["放紀錄的地方 AI 碰得到 → 說出來"] = "AI 碰得到" in m._vault_problem()
         finally: m.os.chmod = real; real(V, 0o700)
+        # 畫面用的複本搬進 VAULT 底下:AI 寫不到,畫面照樣拿得到最新的;放在外面、舊的還在都要說出來
+        # (考場蓋在 /tmp,server 會把 /tmp 底下的工作資料夾交給 AI;真的 /vault 不在那裡。先交回 root)
+        subprocess.run(["chown", "-R", "0:0", V])
+        says = lambda old="/nonexistent": m._console_problems(old)
+        out["複本放在 AI 寫得到的地方 → 開機說出來"] = len(says()) == 1 and "AI 寫得到" in says()[0]
+        N = os.environ["CONSOLE_DIR"] = V + "/console"; os.mkdir(N); os.chmod(N, 0o777)
+        out["複本在正本資料夾底下 → 沒話說"] = says() == []
+        out["舊的資料夾還在 → 開機說出來"] = len(says(C)) == 1 and C in says(C)[0]
+        m._write_quality_metrics({"n": 7}); f = N + "/quality-metrics.json"
+        r = W.ai(["echo 假 >> " + f, "touch %s/new" % N, "ls " + N])
+        out["複本:AI 寫不到,內容是最新的"] = not any(r["got"].values()) and json.load(open(f)) == {"n": 7}
+        out["沒設 CONSOLE_DIR → 說出來"] = (os.environ.pop("CONSOLE_DIR"), says())[1] == ["CONSOLE_DIR 沒設,畫面看不到執行紀錄"]
+        os.environ["CONSOLE_DIR"] = C
         m.VAULT = ""; out["沒設放哪裡 → 說出來"] = "沒設" in m._vault_problem()
     except Exception as e:                                       # noqa: BLE001
         out["整套跑得完"] = False; out["_why"] = repr(e)[:300]
@@ -153,6 +166,8 @@ for k, v in run(SRC).items():
 print("把保護拿掉(要紅)")
 for what, a, b, k in [
     ("紀錄放回 /console", 'return VAULT or os.environ.get("CONSOLE_DIR", "")', 'return os.environ.get("CONSOLE_DIR", "")', "改了複本,評分讀到的還是真的"),
+    ("複本放哪裡都不說", 'if (r.stdout or "").split() != ["ran"]:\n            out.append', 'if False:\n            out.append', "複本放在 AI 寫得到的地方 → 開機說出來"),
+    ("舊的還在也不說", "    if os.path.realpath(old) != os.path.realpath(con) and os.path.isdir(old):", "    if False:", "舊的資料夾還在 → 開機說出來"),
     ("資料夾不收權限", "    os.chmod(VAULT, 0o700)\n", "    os.chmod(VAULT, 0o777)\n", "驗得過才算可以用"),
     ("設定資料夾不加 sticky", "os.chmod(cfg, 0o1770)", "os.chmod(cfg, 0o770)", "設定檔:AI 改不掉、刪不掉、換不掉"),
     ("設定檔交給 AI", "        os.chown(cfg, 0, gid)\n", "        subprocess.run(['chown', '-R', str(uid), cfg])\n", "設定檔:AI 改不掉、刪不掉、換不掉"),
