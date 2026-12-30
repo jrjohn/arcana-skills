@@ -69,9 +69,13 @@ COPY bin/crs-sqlite /usr/local/bin/crs-sqlite
 RUN chmod 755 /usr/local/bin/crs-sqlite && mkdir -p /root/bin \
     && ln -sf /usr/local/bin/crs-sqlite /root/bin/crs-sqlite
 
+# AI 用的 `docker`:一次一份考試、只刪自己這一輪的。只有 AI 的 PATH 會先找到它(server.py 的 WALL_AI_BIN)。
+COPY bin/docker-guard /opt/ai-bin/docker
+RUN chmod 755 /opt/ai-bin/docker
+
 COPY server.py /usr/local/bin/agent-task-node.py
 # 畫面關的檢查:uiux_gate.py 由 server.py 匯入,uiux_click.js 與排版規則 uiux_layout.mjs 送進無頭瀏覽器的容器跑。
-COPY uiux_gate.py uiux_click.js uiux_layout.mjs /usr/local/bin/
+COPY main_lamp.py exam_guard.py uiux_gate.py uiux_click.js uiux_layout.mjs /usr/local/bin/
 
 ENV PORT=8090 \
     AGENT_TASK_TIMEOUT=900 \

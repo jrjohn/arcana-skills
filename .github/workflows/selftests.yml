@@ -36,6 +36,7 @@ jobs:
       - name: 全部自檢
         env:
           SELFTEST_OFFLINE: '1'
+          GUARD_SELFTEST_DOCKER: '1'     # 這台的 docker 只有我們在用,可以真的開容器考守門員
         run: |
           skip='workspace-contract.selftest.py'   # 要 arcana-ai-bpm 的 workspace-git.sh,下一步另外驗
           ls ./*selftest.py | sed 's|^./||' | grep -vxF "$skip" > /tmp/list

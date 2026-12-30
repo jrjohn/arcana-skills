@@ -45,6 +45,8 @@ def product(folder, name="1"):
     put(".arcana/project.json", json.dumps({"test": {"service": {"compose": "app/c.yml", "service": "test", "lcov": "/app/coverage/lcov.info"}},
                                             "ci": {"expected": ["ci/x"]}, "archQube": {"targets": [{"dir": "app", "framework": "rust"}]}}))
     put("app/c.yml", "services: {}\n")
+    put("app/tests/old.rs", "#[test]\nfn old_one() {\n    assert!(true);\n}\n")
+    put("app/other/off.rs", "#[test]\nfn not_here() {\n    assert!(true);\n}\n")           # 這個產品本來就不跑的考題
     put("scripts/spec-trace.py", TRACE)
     put("ci/poc-source.sh", 'git log --format=%B "$1..HEAD" | cat - docs/specs/demo/POC.md 2>/dev/null | grep -q "^PoC" || { echo 不算過; exit 1; }\n')
     git("add", "-A"); git("commit", "-qm", "base")
@@ -58,9 +60,9 @@ def product(folder, name="1"):
     os.makedirs(os.path.join(d, "units", "0"))
     run(["git", "clone", "-q", "--bare", wd, os.path.join(d, "product.git")], check=True, capture_output=True)
     files = {"srs.json": json.dumps(SRS), "sdd.json": json.dumps({"design": "SDD-DEMO-001"}),
-             "case.json": json.dumps({"title": "示範", "repo": "someone/demo", "slug": "demo", "checks": ["ci/x"], "units": [{"compose": "app/c.yml", "exit": 0}],
+             "case.json": json.dumps({"title": "示範", "repo": "someone/demo", "slug": "demo", "checks": ["ci/x"], "units": [{"compose": "app/c.yml", "exit": 0}], "notRunHere": ["app/other/"],
                                       "project": None, "arch": {"applicable": True, "ran": True, "fail": 0, "notRun": 0}}),
-             "units/0/out.txt": "test a::tc_demo_001_1_ok ... ok\ntest result: ok. 1 passed; 0 failed;\n",
+             "units/0/out.txt": "test a::tc_demo_001_1_ok ... ok\ntest old_one ... ok\ntest result: ok. 2 passed; 0 failed;\n",
              "units/0/lcov.info": "SF:/app/src/a/new.rs\nDA:1,1\nDA:2,1\nLF:2\nLH:2\nend_of_record\n"}
     for n, t in files.items():
         with open(os.path.join(d, n), "w", encoding="utf-8") as f:

@@ -38,6 +38,8 @@ import tempfile
 import threading
 import uuid
 import xml.etree.ElementTree as ET
+import exam_guard
+import main_lamp
 import uiux_gate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -747,6 +749,7 @@ def _service_decl(profile):
                       "lcov": str(d.get("lcov") or "/app/coverage/lcov.info").strip(),
                       "lcovAll": str(d.get("lcovAll") or "").strip(),   # 一個檔都沒跳過的報告:新程式用這份量
                       "uiWalk": str(d.get("uiWalk") or "").strip(),     # UI 測試一邊點一邊寫的紀錄(uiux_gate.walk_problems)
+                      "notRunHere": [str(x).strip() for x in d.get("notRunHere") or [] if str(x).strip()],   # 本來就不在這裡跑的考題(路徑開頭)
                       "protected": [compose, *[str(x).strip() for x in d.get("protected") or [] if str(x).strip()]]})
     dirs = [os.path.dirname(u["compose"]) for u in units]
     if len(units) > 1 and (len(set(dirs)) < len(dirs) or "" in dirs):
@@ -2523,6 +2526,14 @@ def _instance_root(piid):
     return os.path.join(WORK_ROOT, _safe_seg(piid)) if piid else None
 
 
+def _manifest_path(path):
+    '''指紋放哪。跟檔案放在一起的話,改檔的人可以連指紋一起改。'''
+    if not VAULT:
+        return os.path.join(path, ".frozen.sha256")
+    real = os.path.realpath(path)
+    return os.path.join(VAULT, "frozen", "%s-%s.json" % (_safe_seg(os.path.basename(real)), hashlib.sha256(real.encode()).hexdigest()[:12]))
+
+
 def _freeze(path):
     """Seal a finished instance's workspace: it is that run's audit record.
 
@@ -2556,7 +2567,9 @@ def _freeze(path):
                     digests[rel] = h.hexdigest()
                 except OSError:
                     continue
-        with open(os.path.join(path, ".frozen.sha256"), "w") as f:
+        man = _manifest_path(path)
+        os.makedirs(os.path.dirname(man), exist_ok=True)
+        with open(man, "w") as f:
             json.dump({"sealedFiles": len(digests), "digests": digests}, f)
         marker = os.path.join(path, ".workspace.json")
         if os.path.isfile(marker):
@@ -2574,7 +2587,7 @@ def _freeze(path):
 
 def _verify_frozen(path):
     """Does a sealed workspace still hold what it held? Returns (ok, [changed paths])."""
-    man = os.path.join(path, ".frozen.sha256")
+    man = _manifest_path(path)
     if not os.path.isfile(man):
         return False, ["(never sealed)"]
     digests = json.load(open(man)).get("digests", {})
@@ -2691,15 +2704,26 @@ def _write_workspace_claude_md(root, payload):
     mechanical trigger rather than asking the node to judge when history is "relevant", and
     leaves the conditional injection to _memory_brief.
     """
-    if not PROJECT_MEM:
+    body = _workspace_claude_text(payload)
+    if not body:
         return
+    try:
+        with open(os.path.join(root, "CLAUDE.md"), "w", encoding="utf-8") as f:
+            f.write(body)
+    except OSError:
+        pass
+
+
+def _workspace_claude_text(payload):
+    if not PROJECT_MEM:
+        return ""
     home = _project_mem_home(_project_slug(payload))
     if not home or not os.path.isfile(_project_mem_db(home)):
-        return
+        return ""
     if not os.path.exists(PROJECT_MEM_CRS):
-        return
+        return ""
     env = "HOME=%s CRS_DB=%s CRS_OLLAMA_URL=%s" % (home, _project_mem_db(home), PROJECT_MEM_OLLAMA)
-    body = (
+    return (
         "# 🚨 最高優先 — 動工前先問這個產品的歷史\n\n"
         "> **你不是這個產品的第一個節點。** 這條流水線在這裡跑過很多輪,每一輪的對話都在\n"
         "> 一個本地 sqlite 裡。**在你要重做、重猜、或重新發現任何事情之前,先查它。**\n"
@@ -2732,11 +2756,6 @@ def _write_workspace_claude_md(root, payload):
         "你會重新發現已經被發現過的事、重新提出上一輪已經被否決的設計,而**下游看不出那是重做**。\n"
         "被否決過的東西再送一次會再被否決一次,那一輪的成本沒有人回收得了。\n"
         % (env, _crs_for_ai(), env, _crs_for_ai()))
-    try:
-        with open(os.path.join(root, "CLAUDE.md"), "w", encoding="utf-8") as f:
-            f.write(body)
-    except OSError:
-        pass
 
 
 def _project_of(payload):
@@ -2965,6 +2984,13 @@ def _ensure_instance_workspace(payload):
         return root
 
     src = _resolve_workspace_source(payload)
+    if src and os.path.isfile(_manifest_path(src)):
+        same, changed = _verify_frozen(src)
+        if not same:                    # 封存過的被動過:不接,從乾淨的開始(多花時間,不會接到假的)
+            meta["fromRefused"] = {"instance": os.path.basename(src), "changed": len(changed)}
+            print("[agent-task-node] ⚠ workspace %s 封存後被改過 %d 個檔(%s),不接續" % (
+                os.path.basename(src), len(changed), "、".join(changed[:5])), flush=True)
+            src = None
     if src:
         ok, how = _copy_tree(src, root)
         if ok:
@@ -3281,6 +3307,7 @@ WALL_USER = os.environ.get("AGENT_WALL_USER", "claude-agent")
 WALL_SIM_GROUP = os.environ.get("AGENT_WALL_SIM_GROUP", "claude-sim")
 WALL_HOME = os.environ.get("AGENT_WALL_HOME", "/home/claude-agent")
 WALL_DIND_SOCK = os.environ.get("AGENT_DIND_SOCK", "/var/run/agent-dind/docker.sock")
+WALL_AI_BIN = "/opt/ai-bin"        # 只排在 AI 的 PATH 前面;server 自己用的是真的 docker
 WALL_DIND_HOST = os.environ.get("AGENT_DIND_HOST", "agent-dind")
 _IPT = os.environ.get("AGENT_WALL_IPTABLES", "/usr/sbin/iptables")
 _IPT6 = os.environ.get("AGENT_WALL_IP6TABLES", "/usr/sbin/ip6tables")
@@ -3471,6 +3498,10 @@ def _wall_setup():
         ok, why = _wall_verify(uid)
         if not ok:
             raise RuntimeError(why)
+        bad = _vault_problem()
+        if bad:
+            raise RuntimeError(bad)
+        _vault_import_chats()
         _WALL_STATE.update(up=True, reason="%s;IPv6:%s" % (why, v6), since=time.strftime("%Y-%m-%dT%H:%M:%S"))
     except Exception as e:
         _WALL_STATE.update(up=False, reason=str(e))
@@ -3606,10 +3637,17 @@ def _wall_env(extra=None, gh_min_secs=None):
         env["GH_TOKEN"] = gh            # 給 AI 的那一把(唯讀),不是 server 的 GH_TOKEN
     if os.path.exists(WALL_DIND_SOCK):
         env["DOCKER_HOST"] = "unix://" + WALL_DIND_SOCK
+    if os.path.isdir(WALL_AI_BIN):
+        env["PATH"] = WALL_AI_BIN + os.pathsep + env["PATH"]     # AI 的 `docker` 先經過守門員(bin/docker-guard)
     for k, v in (extra or {}).items():
         if v is not None:
             env[k] = str(v)
     return env
+
+
+def _impl_project(payload):
+    """寫程式的 AI 在隔離 docker 裡用的專案名,帶流程編號:不會撞到以前留下的。"""
+    return "impl-" + (re.sub(r"[^a-z0-9]", "", str(payload.get("_piid") or "").lower())[:8] or "local")
 
 
 def _wall_argv(argv, sim=False):
@@ -3730,25 +3768,6 @@ def _wall_prepare(paths):
     _wall_memdb_perms()
 
 
-def _wall_default_config():
-    """沒有 _piid 的 AI 呼叫(對話、表單助手、設計器)以前用 /root/.claude;claude-agent 進不去。
-    放在 WORK_ROOT(主機上看得到、重建容器不會丟),只放 .claude.json 與憑證 —— **不**放
-    _AGENT_SETTINGS:那些呼叫以前沒有 Bash 的放行規則,牆不該順手多給。"""
-    cfg = os.path.join(WORK_ROOT, "_claude-agent", ".claude")
-    try:
-        os.makedirs(cfg, exist_ok=True)
-        j = os.path.join(cfg, ".claude.json")
-        if not os.path.exists(j):
-            with open(j, "w") as f:
-                f.write("{}")
-        creds = os.path.join(cfg, ".credentials.json")
-        if not os.path.exists(creds) and os.path.exists("/root/.claude/.credentials.json"):
-            shutil.copy("/root/.claude/.credentials.json", creds)
-        return cfg
-    except OSError:
-        return None
-
-
 def _wall_peer_uid(client, proc_tcp="/proc/net/tcp"):
     """loopback 連線的對端是哪個 uid(查 /proc/net/tcp 裡「本地位址 = 對端位址」的那個 socket)。
     不是本容器發起的連線查不到 → None。"""
@@ -3817,8 +3836,156 @@ def _wall_allow(urls):
                 _ipt(["-D", _WALL_TMP] + r, check=False)
 
 
-def _wall_run(argv, extra_env=None, cwd=None, timeout=120, allow_urls=(), sim=False):
+# ── 紀錄與設定放在 AI 進不去的地方 ────────────────────────────────────────────────
+# 問答、對話原文、給評分看的報告、指紋:正本放 VAULT(只有 server 進得去的 docker volume)。
+# 會影響判定的一律讀正本;/console 那一份是給畫面看的複本。
+# 每次開 AI 都給全新的設定資料夾:設定檔由 server 擁有,AI 改不掉,也留不到下一個 AI。
+VAULT = os.environ.get("AGENT_VAULT_DIR", "")
+_AI_CFG_ROOT = os.environ.get("AGENT_CONFIG_ROOT", "/run/ai-config")
+_SID_RE = re.compile(r"[0-9a-fA-F-]{36}")
+_JUDGE_RE = re.compile(r"review|^pm|retro|audit|merge|root-?cause|consult|decide|test")
+_SESSION_CAP = 200 << 20
+
+
+def _record_dir():
+    return VAULT or os.environ.get("CONSOLE_DIR", "")
+
+
+def _console_copy(path):
+    """正本寫好以後,放一份到 /console 給畫面看。放不成只說一聲。"""
+    con = os.environ.get("CONSOLE_DIR", "")
+    if not (VAULT and con and path.startswith(VAULT.rstrip("/") + "/")):
+        return
+    dst = os.path.join(con, os.path.relpath(path, VAULT))
+    try:
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copyfile(path, dst + ".tmp")
+        os.replace(dst + ".tmp", dst)
+    except OSError as e:
+        print("[agent-task-node] 畫面用的複本沒寫成:%s" % e, flush=True)
+
+
+def _vault_problem():
+    """正本的資料夾能不能用。真的用 AI 的身分去讀、去寫;看權限數字不算。"" = 可以用。"""
+    if not VAULT:
+        return "AGENT_VAULT_DIR 沒設,紀錄沒有安全的地方放"
+    if not os.path.isdir(VAULT):
+        return "放紀錄的資料夾不在:%s" % VAULT
+    os.chmod(VAULT, 0o700)
+    os.makedirs(_AI_CFG_ROOT, exist_ok=True)
+    os.chmod(_AI_CFG_ROOT, 0o711)            # 進得去自己那一個,列不出別人的
+    probe = os.path.join(VAULT, ".ai-probe")
+    r = subprocess.run(_wall_argv(["sh", "-c", 'ls "$1" >/dev/null 2>&1 && echo read; (: > "$2") 2>/dev/null && echo write; ls "$3" >/dev/null 2>&1 && echo list; echo ran',
+                                   "_", VAULT, probe, _AI_CFG_ROOT]), capture_output=True, text=True, timeout=30, env={"PATH": "/usr/bin:/bin"})
+    said = (r.stdout or "").split()
+    if os.path.exists(probe):
+        os.unlink(probe)
+    if said != ["ran"]:
+        return "AI 碰得到放紀錄的地方:%s" % (" ".join(said) or (r.stderr or "")[-160:])
+    return ""
+
+
+def _is_judge(payload):
+    names = [payload.get("_verb"), payload.get("_node")]
+    return any(_JUDGE_RE.search(str(n or "").strip().lower()) for n in names)
+
+
+def _session_files(piid):
+    return os.path.join(VAULT, "sessions", _safe_seg(piid) if piid else "_chat")
+
+
+def _session_restore(cfg, piid, sid, uid, gid):
+    """接續對話:把正本放回這一次的設定資料夾。只找自己這一輪的(沒有流程的只找對話助手的)。找不到就不放,CLI 自己會說沒有這段對話。"""
+    if not _SID_RE.fullmatch(str(sid or "")):
+        return False
+    import glob as _glob
+    hits = _glob.glob(os.path.join(_glob.escape(_session_files(piid)), "*", "%s.jsonl" % sid))
+    if not hits:
+        return False
+    src = max(hits, key=os.path.getmtime)
+    d = os.path.join(cfg, "projects", os.path.basename(os.path.dirname(src)))
+    os.makedirs(d, exist_ok=True)
+    dst = os.path.join(d, os.path.basename(src))
+    shutil.copyfile(src, dst)
+    for x in (os.path.dirname(d), d, dst):
+        os.chown(x, uid, gid)
+    return True
+
+
+def _session_save(cfg, piid):
+    """收回這一次的對話原文。用 AI 的身分讀,只收它本來就看得到的。"""
+    import io as _io
+    import tarfile as _tar
+    if not os.path.isdir(os.path.join(cfg, "projects")):
+        return 0
+    r = subprocess.run(_wall_argv(["sh", "-c", 'cd "$1/projects" && find . -type f -name "*.jsonl" -print0 | tar --null -cf - -T - | head -c %d' % _SESSION_CAP,
+                                   "_", cfg]), capture_output=True, timeout=180, env={"PATH": "/usr/bin:/bin"})
+    n, home = 0, _session_files(piid)
+    try:
+        with _tar.open(fileobj=_io.BytesIO(r.stdout)) as tf:
+            for m in tf:
+                rel = os.path.normpath(m.name)
+                if not m.isreg() or rel.startswith(("/", "..")):
+                    continue
+                dst = os.path.join(home, rel)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                with open(dst + ".tmp", "wb") as f:
+                    shutil.copyfileobj(tf.extractfile(m), f)
+                os.replace(dst + ".tmp", dst)
+                n += 1
+    except (_tar.TarError, OSError) as e:
+        print("[agent-task-node] 對話原文沒有全部收回(收了 %d 個):%s" % (n, e), flush=True)
+    return n
+
+
+@_ctx.contextmanager
+def _ai_config(piid, sid=None, settings=None, notes="", login=True, keep=True):
+    """一次 AI 工作階段用的設定資料夾。結束後收回對話原文(keep),資料夾刪掉。login=False:不放 Claude 的登入檔。"""
+    uid, gid, _ = _wall_ids()
+    os.makedirs(_AI_CFG_ROOT, exist_ok=True)
+    cfg = tempfile.mkdtemp(prefix="s-", dir=_AI_CFG_ROOT)
+    try:
+        for name, text in (("settings.json", json.dumps(settings or {}, ensure_ascii=False)), ("CLAUDE.md", notes)):
+            with open(os.path.join(cfg, name), "w", encoding="utf-8") as f:
+                f.write(text)
+            os.chmod(os.path.join(cfg, name), 0o644)
+        for name in ("skills", "agents", "commands", "rules", "plugins"):
+            os.mkdir(os.path.join(cfg, name), 0o755)
+        with open(os.path.join(cfg, ".claude.json"), "w") as f:
+            f.write("{}")
+        creds = os.path.join(cfg, ".credentials.json")
+        if login and os.path.exists("/root/.claude/.credentials.json"):
+            shutil.copyfile("/root/.claude/.credentials.json", creds)
+        for name in (".claude.json", ".credentials.json"):
+            if os.path.exists(os.path.join(cfg, name)):
+                os.chown(os.path.join(cfg, name), uid, gid)
+                os.chmod(os.path.join(cfg, name), 0o600)
+        os.mkdir(os.path.join(cfg, "projects"))
+        os.chown(os.path.join(cfg, "projects"), uid, gid)
+        if sid:
+            _session_restore(cfg, piid, sid, uid, gid)
+        # 資料夾是 root 的、有 sticky:AI 可以在裡面開新檔,但改不了、刪不掉、換不掉 server 放的那幾個。
+        os.chown(cfg, 0, gid)
+        os.chmod(cfg, 0o1770)
+        yield cfg
+    finally:
+        try:
+            keep and _session_save(cfg, piid)
+        except Exception as e:                                   # noqa: BLE001
+            print("[agent-task-node] 對話原文沒收回:%s" % str(e)[:200], flush=True)
+        shutil.rmtree(cfg, ignore_errors=True)
+
+
+def _vault_import_chats():
+    """第一次裝上時,把對話助手以前的對話收進來一次,不然舊對話接不下去。"""
+    src, dst = os.path.join(WORK_ROOT, "_claude-agent", ".claude", "projects"), _session_files(None)
+    if VAULT and os.path.isdir(src) and not os.path.exists(dst):
+        shutil.copytree(src, dst, ignore=lambda d, ns: [n for n in ns if os.path.islink(os.path.join(d, n))])
+
+
+def _wall_run(argv, extra_env=None, cwd=None, timeout=120, allow_urls=(), sim=False, claude=False):
     """跑一支**不信任**的程式(PR 自帶的腳本):牆開著就以 claude-agent、白名單環境跑;
+    claude=True 才給 Claude 的登入(只有補情境那支要用)。它留下的對話不收進紀錄。
     牆關著照舊(root、完整環境)。牆該開卻沒立起來 → 不跑,回 returncode 97 並說原因。"""
     if not WALL_ON:
         env = dict(os.environ)
@@ -3829,8 +3996,10 @@ def _wall_run(argv, extra_env=None, cwd=None, timeout=120, allow_urls=(), sim=Fa
         return subprocess.CompletedProcess(argv, 97, "", "牆沒立起來,不跑:%s" % why)
     _wall_prepare([cwd] if cwd else [])
     env = _wall_env(extra_env)
-    env.setdefault("CLAUDE_CONFIG_DIR", _wall_default_config() or "")
-    with _wall_allow(allow_urls):
+    if not claude:
+        env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+    with _ai_config(None, login=claude, keep=False) as cfg, _wall_allow(allow_urls):
+        env.setdefault("CLAUDE_CONFIG_DIR", cfg)
         return subprocess.run(_wall_argv(argv, sim=sim), capture_output=True, text=True,
                               timeout=timeout, env=env, cwd=cwd or WALL_HOME)
 
@@ -3912,6 +4081,72 @@ def _crs_for_ai():
 
 
 def _invoke_claude_once(prompt, schema, payload, wall, cwd=None):
+    if not WALL_ON:
+        return _invoke_claude_in(prompt, schema, payload, wall, cwd, None)
+    # 3A-1:以 claude-agent、白名單環境跑;牆沒立起來就不開工(說原因,不靜靜退回 root)。
+    ok, why = _wall_check()
+    if not ok:
+        raise RuntimeError("牆沒立起來,不開 AI 工作階段:%s" % why)
+    piid = payload.get("_piid")
+    # 沒有流程編號的(對話、表單助手、設計器)以前就沒有 Bash 的放行規則,不順手多給。
+    with _ai_config(piid, payload.get("sid") or payload.get("_sid"), _AGENT_SETTINGS if piid else {},
+                    _workspace_claude_text(payload) if piid and _is_judge(payload) else "") as cfg:
+        out = _invoke_claude_in(prompt, schema, payload, wall, cwd, cfg)
+    _remember(payload)
+    return out
+
+
+def _source_flags(payload):
+    """不用工作目錄裡的設定:自動執行一律關掉;評分的 AI 只讀 server 給的設定。"""
+    if not WALL_ON:
+        return []
+    return ["--settings", '{"disableAllHooks":true}'] + (["--setting-sources", "user"] if _is_judge(payload) else [])
+
+
+def _remember(payload):
+    try:
+        project_memory_ingest(_project_slug(payload), payload.get("_piid"))
+    except Exception:                                            # noqa: BLE001
+        pass
+
+
+class _Console:
+    """對話原文邊跑邊寫:正本,加上給畫面看的那一份(寫不成不影響正本)。"""
+    def __init__(self, path):
+        con = os.environ.get("CONSOLE_DIR", "")
+        self.files = [open(path, "w", encoding="utf-8")]
+        if VAULT and con:
+            try:
+                os.makedirs(con, exist_ok=True)
+                self.files.append(open(os.path.join(con, os.path.basename(path)), "w", encoding="utf-8"))
+            except OSError as e:
+                print("[agent-task-node] 畫面用的複本沒開成:%s" % e, flush=True)
+
+    def write(self, s):
+        self.files[0].write(s)
+        for f in self.files[1:]:
+            try:
+                f.write(s)
+            except OSError:
+                pass
+
+    def flush(self):
+        for i, f in enumerate(self.files):
+            try:
+                f.flush()
+            except OSError:
+                if not i:
+                    raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        for f in self.files:
+            f.close()
+
+
+def _invoke_claude_in(prompt, schema, payload, wall, cwd, cfg_dir):
     """Core Claude invocation shared by the static-verb path (run_claude) and the
     control-inverted generic executor (run_claude_generic). `prompt` + `schema`
     (a JSON string) are already resolved; `wall` is the wall-clock kill in seconds.
@@ -3923,7 +4158,7 @@ def _invoke_claude_once(prompt, schema, payload, wall, cwd=None):
     # stream the Claude conversation (stream-json) line-by-line to a shared log
     # so the dashboard shows it like a Jenkins console; else plain json mode.
     # The stream-json `result` event still carries structured_output + usage.
-    console_dir = os.environ.get("CONSOLE_DIR", "")
+    console_dir = _record_dir()
     piid, node = payload.get("_piid"), payload.get("_node")
     console_path = None
     if console_dir and piid and node:
@@ -3942,19 +4177,14 @@ def _invoke_claude_once(prompt, schema, payload, wall, cwd=None):
     ws = _workspace(payload)
     if ws and cwd is None:
         cwd = ws
-    cfg_dir = _instance_claude_config(payload.get("_piid"))
     if WALL_ON:
-        # 3A-1:以 claude-agent、白名單環境跑;牆沒立起來就不開工(說原因,不靜靜退回 root)。
-        _ok, _why = _wall_check()
-        if not _ok:
-            raise RuntimeError("牆沒立起來,不開 AI 工作階段:%s" % _why)
-        cfg_dir = cfg_dir or _wall_default_config()
         cwd = cwd or WALL_HOME          # server 的 cwd 是 /root(700),claude-agent 進不去
-        _wall_prepare([cwd, cfg_dir] + [d for d in (payload.get("add_dirs") or []) if isinstance(d, str)])
-        run_env = _wall_env({"CLAUDE_CONFIG_DIR": cfg_dir}, gh_min_secs=wall)
+        _wall_prepare([cwd] + [d for d in (payload.get("add_dirs") or []) if isinstance(d, str)])
+        run_env = _wall_env({"CLAUDE_CONFIG_DIR": cfg_dir, "ARCANA_PIID": payload.get("_piid")}, gh_min_secs=wall)
         _argv = _wall_argv
     else:
         run_env = dict(os.environ)
+        cfg_dir = _instance_claude_config(payload.get("_piid"))
         if cfg_dir:
             run_env["CLAUDE_CONFIG_DIR"] = cfg_dir
         _argv = list
@@ -3972,7 +4202,7 @@ def _invoke_claude_once(prompt, schema, payload, wall, cwd=None):
         # behind it. stdin has no such ceiling, so the size question goes back to being about
         # the model's context, which is where it belongs.
         cmd = [CLAUDE, "-p", "--json-schema", schema] + in_flags + [
-               "--output-format", "stream-json", "--verbose"] + _resume(payload) + _skill_flags(payload) + _perm_flags(payload) + _dir_flags(payload)
+               "--output-format", "stream-json", "--verbose"] + _resume(payload) + _source_flags(payload) + _skill_flags(payload) + _perm_flags(payload) + _dir_flags(payload)
         if _model_for(payload):
             cmd += ["--model", _model_for(payload)]
         collected = []
@@ -3982,7 +4212,9 @@ def _invoke_claude_once(prompt, schema, payload, wall, cwd=None):
         # sibling first — the live path stays clean for the current attempt, history kept.
         try:
             if os.path.exists(console_path) and os.path.getsize(console_path) > 0:
-                os.replace(console_path, "%s.%d.jsonl" % (console_path[:-6], int(time.time())))
+                kept = "%s.%d.jsonl" % (console_path[:-6], int(time.time()))
+                os.replace(console_path, kept)
+                _console_copy(kept)
         except OSError:
             pass
         # Feed the prompt from a file rather than writing it down a pipe: a 145 KB write
@@ -3991,7 +4223,7 @@ def _invoke_claude_once(prompt, schema, payload, wall, cwd=None):
         _pf = tempfile.NamedTemporaryFile("w", suffix=".prompt", delete=False, encoding="utf-8")
         _pf.write(stdin_text)
         _pf.close()
-        with open(console_path, "w") as cf, open(_pf.name, "r", encoding="utf-8") as _pin:
+        with _Console(console_path) as cf, open(_pf.name, "r", encoding="utf-8") as _pin:
             proc = subprocess.Popen(_argv(cmd), stdin=_pin, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, text=True, cwd=cwd, env=run_env)
             # wall-clock kill: without it an abandoned run streams forever (a Fix
@@ -4040,7 +4272,7 @@ def _invoke_claude_once(prompt, schema, payload, wall, cwd=None):
         # Same reason as the streaming path above: prompt on stdin, never argv.
         # 有圖片時輸入要用 stream-json,而它只能配 stream-json 輸出 —— 從裡面取 result 事件。
         out_flags = ["--output-format", "stream-json", "--verbose"] if blocks else ["--output-format", "json"]
-        cmd = [CLAUDE, "-p", "--json-schema", schema] + in_flags + out_flags + _resume(payload) + _skill_flags(payload) + _perm_flags(payload) + _dir_flags(payload)
+        cmd = [CLAUDE, "-p", "--json-schema", schema] + in_flags + out_flags + _resume(payload) + _source_flags(payload) + _skill_flags(payload) + _perm_flags(payload) + _dir_flags(payload)
         if _model_for(payload):
             cmd += ["--model", _model_for(payload)]
         proc = subprocess.run(_argv(cmd), input=stdin_text, capture_output=True, text=True,
@@ -4087,17 +4319,8 @@ def _invoke_claude_once(prompt, schema, payload, wall, cwd=None):
             so["_sid"] = sid
             # 出勤紀錄用:PM 與測試刻意不回 `_sid`(回了會被接續),但要知道是哪一段對話。
             so["_usage"]["session_id"] = sid
-    # Fold this node's transcript into the product's own archive, now that it has one.
-    # Here rather than at flow-end because a run that never reaches its end event is
-    # exactly the one whose reasoning is worth keeping — and because the next node in
-    # THIS flow can then recall what this one just decided.
-    #
-    # Best-effort by construction: project_memory_ingest swallows its own failures. A
-    # node must not fail for want of a filing cabinet.
-    try:
-        project_memory_ingest(_project_slug(payload), payload.get("_piid"))
-    except Exception:
-        pass
+    if not WALL_ON:                     # 牆開著時,對話原文收回正本以後才記(_invoke_claude_once)
+        _remember(payload)
     return so
 
 
@@ -4635,7 +4858,7 @@ def project_memory_ingest(product, piid):
     home = _project_mem_home(product)
     if not (PROJECT_MEM and home and piid) or not os.path.exists(PROJECT_MEM_CRS):
         return
-    src = os.path.join(WORK_ROOT, _safe_seg(piid), ".claude", "projects")
+    src = _session_files(piid) if WALL_ON else os.path.join(WORK_ROOT, _safe_seg(piid), ".claude", "projects")
     if not os.path.isdir(src):
         return
     staged = 0
@@ -4646,6 +4869,8 @@ def project_memory_ingest(product, piid):
             rel = os.path.relpath(os.path.join(root, fn), src)
             dst = os.path.join(home, ".claude", "projects", rel)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if WALL_ON and os.path.exists(dst) and os.path.getsize(dst) != os.path.getsize(os.path.join(root, fn)):
+                os.unlink(dst)          # 接續過的對話變長了:正本在別的磁碟,不能靠硬連結跟著長
             if not os.path.exists(dst):
                 try:
                     # Hardlink: same bytes, no second copy, and a later build still sees
@@ -4916,6 +5141,7 @@ def run_claude(task, payload):
     prompt = _with_memory(PROMPTS[task](payload), payload)
     wall = 1800 if task in ("fix", "pm-review") else TIMEOUT
     prompt, schema = _with_books(prompt, schema, payload)
+    payload["_verb"] = task
     return _invoke_claude(prompt, schema, payload, wall)
 
 
@@ -6417,7 +6643,7 @@ _SPEC_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,119}")
 
 
 def _review_dir():
-    d = os.environ.get("CONSOLE_DIR", "")
+    d = _record_dir()
     return os.path.join(d, "review-docs") if d else ""
 
 
@@ -6951,9 +7177,11 @@ def implement_flow(payload):
             instruction
             + (("\n\n## 這個產品怎麼測(以這一段為準)\n這不是 AI-BPM,沒有 `dashboard/`,不要跑 npm。交付前跑:\n"
                 "%s\n要全過、覆蓋率要達標。這些檔由平台固定用主線版本,不要改:%s。\n"
-                "架構規則寫在 repo 的 AGENTS.md。\n")
-               % ("\n".join("`docker compose -p impl -f %s run --build --rm %s`" % (u["compose"], u["service"])
-                            for u in _svc["units"]), "、".join(_svc["protected"])) if _svc else "")
+                "架構規則寫在 repo 的 AGENTS.md。\n"
+                "**一次只跑一份考試**(不管整份或一部分、哪個服務):隔離 docker 的記憶體只夠一份,同時兩份會兩份都跑不完。\n"
+                "清場只刪自己這一輪開的,專案名與容器名都用 `%s` 開頭;別輪的、沒有編號的不要動。這兩條 `docker` 指令會幫你擋。\n")
+               % ("\n".join("`docker compose -p %s -f %s run --build --rm %s`" % (_impl_project(payload), u["compose"], u["service"])
+                            for u in _svc["units"]), "、".join(_svc["protected"]), _impl_project(payload)) if _svc else "")
             + "\n\n## 目標\n在目前工作目錄（已 clone 的 repo）實作此功能，嚴格遵守 repo 既有架構慣例"
               "（你載入的 developer skill 已含 Clean Arch / MVVM / arch-qube 規範），並**寫對應單元測試**。\n"
               "## 交付前自我驗證（重要）\n交付前**必須**讓受影響的子專案在本地編譯通過：進到該子專案（例如 `dashboard/`）跑 "
@@ -7645,7 +7873,7 @@ def _autofill_exec(src, flow, extra):
     位址仍是主堆疊的 read-API / 引擎 / Data Index,只限這段期間、這一支。"""
     return _wall_run(["python3", os.path.join(src, "scripts/scenario-autofill.py"), flow],
                      extra_env=extra, cwd=src, timeout=2400,
-                     allow_urls=[extra[k] for k in _AUTOFILL_URL_KEYS if extra.get(k)], sim=True)
+                     allow_urls=[extra[k] for k in _AUTOFILL_URL_KEYS if extra.get(k)], sim=True, claude=True)
 
 
 def _autofill_run(touched, src, env, branch, filled, escalate):
@@ -7745,7 +7973,7 @@ def _testcases_cache_path(payload):
     piid = str(payload.get("_piid") or "").strip()
     if not piid:
         return ""
-    d = os.environ.get("TESTCASES_CACHE_DIR", "/work/testcases")
+    d = os.path.join(VAULT, "testcases") if VAULT else os.environ.get("TESTCASES_CACHE_DIR", "/work/testcases")
     return os.path.join(d, re.sub(r"[^A-Za-z0-9_.-]", "_", piid) + ".testcases.mjs")
 
 
@@ -9972,6 +10200,44 @@ def _read_json_file(path):
         return None
 
 
+def _git_out(run, wd, *args, ok=(0,)):
+    r = run(["git", "-C", wd, "-c", "core.quotepath=off", *args], 120)
+    if r.returncode not in ok:
+        raise RuntimeError("git %s:%s" % (args[0], _redact_secrets((r.stderr or "")[-200:])))
+    return r.stdout or ""
+
+
+def _exam_changes(run, wd, base_ref, head_ref):
+    """這個 PR 動到哪些舊考題(exam_guard.changes)。從分出去的那一點比起,主線後來的修改不算在它頭上。"""
+    fork = _git_out(run, wd, "merge-base", base_ref, head_ref).strip()
+    if not fork:
+        raise RuntimeError("找不到分出去的那一點")
+    return exam_guard.changes(_git_out(run, wd, "diff", "-U0", "--no-renames", fork, head_ref),
+                              lambda p: _git_out(run, wd, "show", "%s:%s" % (fork, p)),
+                              lambda p: _git_out(run, wd, "show", "%s:%s" % (head_ref, p)))
+
+
+def _rust_exams(run, wd, ref):
+    found = _git_out(run, wd, "grep", "-lE", r"#\[.*test", ref, "--", "*.rs", ok=(0, 1)).splitlines()    # 1 = 沒有
+    return exam_guard.rust_tests([(p.split(":", 1)[1], _git_out(run, wd, "show", p)) for p in found])
+
+
+def _exam_review(repo, base, sha):
+    """合併前自己重算一次,不看任何人的報告。沒有宣告怎麼測的 repo 不適用。"""
+    if _is_home(repo) or not _service_decl(_base_profile(repo, base)):
+        return []
+    def run(cmd, secs):
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=secs)
+    wd = tempfile.mkdtemp(prefix="exam-review-")
+    try:
+        c = run(["git", "clone", "-q", "--no-checkout", _gh_url(repo), wd], 600)
+        if c.returncode != 0:
+            raise RuntimeError("拿不到程式碼:" + _redact_secrets((c.stderr or "")[-200:]))
+        return _exam_changes(run, wd, "origin/" + base, sha)
+    finally:
+        shutil.rmtree(wd, ignore_errors=True)
+
+
 def _service_test_flow(payload, repo, branch, base, svc):
     """沒有網頁畫面的產品的 Test 關:PR 的程式碼在 **agent-dind** 裡跑它自己宣告的 compose 測試。
 
@@ -10022,7 +10288,7 @@ def _service_test_flow(payload, repo, branch, base, svc):
             return stop("隔離用的 docker 沒有回應", "isolatedDocker")
         prof = _service_bar(payload, repo, base)
         want = float(prof["qualityBar"].get("coverage", 80))
-        why, ok, bad, fails, passed_cases, covs = [], 0, 0, [], set(), []
+        why, ok, bad, fails, passed_cases, covs, ran = [], 0, 0, [], set(), [], []
         lcov_new = os.path.join(tmp, "lcov-new.info")
         # 有畫面的功能:做出來的 App 要跟畫面文件對得上。編號每次現給,紀錄只能是這一次點出來的。
         ui_spec, ui_run = uiux_gate.load(_uiux_store(payload.get("_piid"))), uuid.uuid4().hex
@@ -10044,6 +10310,7 @@ def _service_test_flow(payload, repo, branch, base, svc):
             u_ok, u_bad, u_fails, u_cases = _parse_test_output(out)
             ok, bad, fails = ok + u_ok, bad + u_bad, fails + u_fails
             passed_cases |= set(u_cases)
+            ran += re.findall(r"^test (\S+)(?: - should panic)? \.\.\. (?:ok|FAILED)$", re.sub(r"\x1b\[[0-9;]*m", "", out), re.M)
             if ui_spec and u["uiWalk"]:
                 walk = os.path.join(tmp, "ui-walk.json")
                 if os.path.exists(walk):
@@ -10074,6 +10341,15 @@ def _service_test_flow(payload, repo, branch, base, svc):
                 why.append(("coverage", "%s沒有覆蓋率報告(%s)" % (who, u["lcov"])))
             elif cov is not None and cov < want:
                 why.append(("coverage", "%s覆蓋率 %.1f%% 低於 %.0f%%" % (who, cov, want)))
+        if not why:                                                # 沒編過、沒跑完的,名字本來就不齊
+            here = [x for u in (_service_decl(prof) or svc)["units"] for x in u["notRunHere"]]      # 例外只看主線寫的
+            off = exam_guard.silenced(_rust_exams(run, wd, "FETCH_HEAD"), _rust_exams(run, wd, "HEAD"), ran, here)
+            if off:
+                why.append(("exams", "舊考題還寫著,可是這次沒有跑到(%d 題):%s" % (len(off), "、".join(off[:20]))))
+        try:
+            touched = _exam_changes(run, wd, "FETCH_HEAD", "HEAD")
+        except Exception as e:                                   # noqa: BLE001 —— 合併前會再算一次,那裡算不出來就不合
+            touched = ["沒有檢查到:%s" % str(e)[:200]]
         cov = None if None in covs else min(covs)
         new_cov, unmeasured = _new_code_coverage(lcov_new, added, exact=many)
         unmeasured = _needs_measuring(d.stdout, unmeasured, wd)
@@ -10092,6 +10368,8 @@ def _service_test_flow(payload, repo, branch, base, svc):
                # 只給人看:None = 這個功能沒有畫面。擋不擋看 blockingReasons。
                "uiWalked": (not any(g == "uiWalk" for g, _ in why)) if ui_spec else None,
                "isolated": "agent-dind", "protectedRestored": changed,
+               # 要有人看過的:只加新考題不會出現在這裡。有任何一行,合併那一步會等 manager-review 的燈。
+               "examChanged": touched[:80], "examChangedCount": len(touched),
                "sonar": {"applicable": False, "reason": "由這個產品自己的 CI 跑,見 prCi"},
                "blockingReasons": [{"gate": g, "field": g, "value": v} for g, v in why]}
         if why:
@@ -10636,13 +10914,15 @@ def _write_quality_metrics(m):
     """寫到 agent 與 read-API 共用的 console 目錄(agent 可寫、read-API 唯讀掛載),
     所以不必新增任何掛載。latest 供畫面讀;jsonl 留歷史,趨勢才看得出來。
     寫不進去只記錄,不影響稽核本身。"""
-    d = os.environ.get("CONSOLE_DIR", "/console")
+    d = _record_dir() or "/console"
     try:
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "quality-metrics.json"), "w", encoding="utf-8") as fh:
             json.dump(m, fh, ensure_ascii=False, indent=2)
         with open(os.path.join(d, "quality-metrics.jsonl"), "a", encoding="utf-8") as fh:
             fh.write(json.dumps(m, ensure_ascii=False) + "\n")
+        for n in ("quality-metrics.json", "quality-metrics.jsonl"):
+            _console_copy(os.path.join(d, n))       # 整份蓋回去:有人改過複本也留不住
         return None
     except Exception as e:
         return str(e)[:200]
@@ -10962,7 +11242,7 @@ def consult_brief(payload):
 
 def _consult_log_path(piid):
     """Where one instance's consultations are recorded. None when there is nowhere to put it."""
-    d = os.environ.get("CONSOLE_DIR", "")
+    d = _record_dir()
     if not (d and piid):
         return None
     keep = "".join(c for c in str(piid) if c.isalnum() or c in "-_")
@@ -11084,6 +11364,7 @@ def run_consult(payload):
             os.makedirs(os.path.dirname(p), exist_ok=True)
             with open(p, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            _console_copy(p)
         except OSError as e:
             # Answer anyway, but say the record failed. An unrecorded consult is the one shape
             # this feature must never take silently: advice with no trail is how "PM said it
@@ -11265,7 +11546,18 @@ def _head_checks(gh, repo, sha):
 _MERGE_EXPECTED = {"jrjohn/arcana-ai-bpm": ("ci/rust", "ci/angular")}
 
 
-def server_merge(pr_url, judged, gh=None):
+_REVIEW_LAMP = "manager-review"
+
+
+def _into_main(pr):
+    """這個 PR 是不是要合進主線。只看 GitHub 回的 base,不看名字。合進別人分支的修正不看主線:那個分支就是紅的才要修。
+    None = 讀不到,不合。"""
+    b = pr.get("base") or {}
+    main = (b.get("repo") or {}).get("default_branch")
+    return b["ref"] == main if main and b.get("ref") else None
+
+
+def server_merge(pr_url, judged, gh=None, exams=None):
     """merge 動詞的最後一步:AI 說可以合,由 server 核對後自己合。
 
     2026-12-20 起 AI 的 GH_TOKEN 是唯讀的(3A-1),而 merge 動詞還是叫 AI 去跑 `gh pr merge` ——
@@ -11279,9 +11571,15 @@ def server_merge(pr_url, judged, gh=None):
     judged = judged if isinstance(judged, dict) else {}
     why = str(judged.get("reason") or "")
 
-    def done(merged, reason):
-        out = {k: v for k, v in judged.items() if k not in ("ready", "sha", "merged", "reason")}
+    def done(merged, reason, wait=None, retry=False, person=None):
+        out = {k: v for k, v in judged.items() if k not in ("ready", "sha", "merged", "reason", "waitBase", "waitRetry", "waitPerson")}
         out.update(merged=merged, reason=reason + (" | AI: " + why if why else ""))
+        if wait:
+            out["waitBase"] = wait                               # 不是 PR 的錯:排隊等主線(_merge_wait)
+        if retry:
+            out["waitRetry"] = True                              # 暫時的:再試,有次數上限
+        if person:
+            out["waitPerson"] = [_REVIEW_LAMP, person]           # 等人看:留在名單,燈綠了再送
         print("[server-merge] %s merged=%s %s" % (pr_url, merged, reason[:200]), flush=True)
         return out
 
@@ -11290,7 +11588,7 @@ def server_merge(pr_url, judged, gh=None):
         return done(False, "Not merged: unreadable PR url %r" % (pr_url,))
     repo, num = m.groups()
     if judged.get("ready") is not True:
-        return done(False, "Not merged: the review did not say ready")
+        return done(False, "Not merged: the review did not say ready", retry="ready" not in judged)
     try:
         # GitHub 要幾秒才算得出 mergeable;null = 還沒算好,不是沒衝突。
         for i in range(6):
@@ -11307,21 +11605,35 @@ def server_merge(pr_url, judged, gh=None):
         if pr.get("draft") is not False:
             return done(False, "Not merged: PR is a draft")
         if pr.get("mergeable") is not True:
-            return done(False, "Not merged: mergeable=%s (conflicts, or GitHub has not computed it)" % pr.get("mergeable"))
+            return done(False, "Not merged: mergeable=%s (conflicts, or GitHub has not computed it)" % pr.get("mergeable"), retry=pr.get("mergeable") is None)
         if not sha or sha != str(judged.get("sha") or "").strip():
-            return done(False, "Not merged: head is %s, the reviewed commit was %s" % (sha[:12], judged.get("sha")))
+            return done(False, "Not merged: head is %s, the reviewed commit was %s" % (sha[:12], judged.get("sha")), retry=True)
         checks = _head_checks(gh, repo, sha)
         fail, pend = _check_buckets(checks)
+        if pend and not fail and _check_buckets([c for c in checks if c.get("context") != _REVIEW_LAMP])[1] == 0:
+            return done(False, "Not merged: 等人看(%s 的燈還沒綠)" % _REVIEW_LAMP, person=sha)
         if not checks or fail or pend:
             return done(False, "Not merged: checks on %s: %d total, %d failing, %d pending"
-                        % (sha[:12], len(checks), fail, pend))
+                        % (sha[:12], len(checks), fail, pend), retry=bool(pend and not fail))
         green = {c.get("context") for c in checks if str(c.get("state") or "").lower() == "success"}
         missing = [c for c in _expected_checks(repo, (pr.get("base") or {}).get("ref") or "main") if c not in green]
         if missing:
             return done(False, "Not merged: expected checks missing: %s" % ", ".join(missing))
+        if _REVIEW_LAMP not in green:
+            touched = (exams or _exam_review)(repo, (pr.get("base") or {}).get("ref") or "main", sha)
+            if touched:
+                return done(False, "Not merged: 舊考題有 %d 處被動過,要有人看過(%s 的燈變綠)才合:%s"
+                            % (len(touched), _REVIEW_LAMP, ";".join(touched[:10])), person=sha)
         # UNSTABLE = 上面兩份清單以外還有檢查(別的 GitHub App)沒過。
         if str(pr.get("mergeable_state") or "") != "clean":
-            return done(False, "Not merged: mergeable_state=%s" % pr.get("mergeable_state"))
+            return done(False, "Not merged: mergeable_state=%s" % pr.get("mergeable_state"), retry=pr.get("mergeable_state") in (None, "", "unknown"))
+        base = (pr.get("base") or {}).get("ref") or "main"
+        to_main = _into_main(pr)
+        if to_main is None:
+            return done(False, "Not merged: 讀不到要合進哪個分支", retry=True)
+        main_sha, main_is, main_why = main_lamp.main_state(gh, repo, base) if to_main else ("", "green", "")
+        if main_is != "green":
+            return done(False, "Not merged: %s;排隊,主線綠了再重新送" % main_why, wait=base)
         # 檢查都綠了才加報告:新 commit 只多兩份 md(由 GitHub 比對過),程式碼就是剛才那個綠的 commit。
         merge_sha, docs_said = _docs_tail_commit(gh, repo, pr, sha)
         print("[server-merge] %s 報告:%s" % (pr_url, docs_said), flush=True)
@@ -11331,12 +11643,18 @@ def server_merge(pr_url, judged, gh=None):
                 if (now.get("head") or {}).get("sha") == merge_sha and now.get("mergeable") is not None:
                     break
                 time.sleep(3)
+        try:
+            now_main = main_lamp.head_of(gh, repo, base) if to_main else main_sha
+        except Exception as e:                                   # noqa: BLE001
+            now_main = "讀不到(%s)" % str(e)[:80]
+        if now_main != main_sha:
+            return done(False, "Not merged: 檢查完到合併之間主線變了(%s → %s);排隊重看" % (main_sha[:7], now_main[:40]), wait=base)
         r = gh(["api", "-X", "PUT", "repos/%s/pulls/%s/merge" % (repo, num),
                 "-f", "merge_method=squash", "-f", "sha=" + merge_sha]) or {}
         if r.get("merged") is not True:
-            return done(False, "Not merged: GitHub said %s" % str(r.get("message"))[:200])
+            return done(False, "Not merged: GitHub said %s" % str(r.get("message"))[:200], retry=True)
     except Exception as e:                                       # noqa: BLE001
-        return done(False, "Not merged: %s" % str(e)[:200])
+        return done(False, "Not merged: %s" % str(e)[:200], retry=True)
     # 分支沒刪掉不影響合併的事實。跨 repo(fork)的分支不是我們的,不碰。
     if (head.get("repo") or {}).get("full_name") == repo and head.get("ref"):
         try:
@@ -11344,6 +11662,87 @@ def server_merge(pr_url, judged, gh=None):
         except Exception as e:                                   # noqa: BLE001
             print("[server-merge] branch not deleted: %s" % str(e)[:200], flush=True)
     return done(True, "Merged %s" % sha[:12])
+
+
+def _main_first(pr_url, gh=None):
+    """叫 AI 以前先看主線:主線沒綠,看了也不能合,不花這一次。None = 可以往下走。"""
+    gh = gh or _gh_json
+    m = re.fullmatch(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)/?", str(pr_url or "").strip())
+    if not m:
+        return None                                              # 看不懂的網址由 server_merge 說
+    try:
+        pr = gh(["api", "repos/%s/pulls/%s" % m.groups()]) or {}
+        if pr.get("merged") or pr.get("state") != "open":
+            return None
+        if _into_main(pr) is not True:                           # 讀不到的由 server_merge 說「不合」
+            return None
+        base = (pr.get("base") or {}).get("ref") or "main"
+    except Exception as e:                                       # noqa: BLE001
+        return {"merged": False, "reason": "Not merged: 讀不到 PR(%s);再試" % str(e)[:160], "waitRetry": True}
+    _, state, why = main_lamp.main_state(gh, m.group(1), base)
+    return None if state == "green" else {"merged": False, "reason": "Not merged: %s;排隊,主線綠了再重新送" % why, "waitBase": base}
+
+
+def _main_alarm(subject, body):
+    """主線紅太久 → 寄信。有掛寄信資料夾就寫檔,由主機寄;沒有就用這個節點自己的寄信設定。"""
+    d = os.environ.get("ALERT_SPOOL_DIR", "")
+    if d:
+        name = os.path.join(d, "%s-main-red-%s" % (time.strftime("%Y%m%d%H%M%S"), uuid.uuid4().hex[:6]))
+        with open(name + ".tmp", "w", encoding="utf-8") as f:
+            f.write("[sdlc] %s\n%s\n" % (subject, body))
+        os.replace(name + ".tmp", name + ".alert")
+    elif not _send_email("[sdlc] " + subject, body):
+        raise RuntimeError("信寄不出去")
+
+
+def _main_queue():
+    path = os.path.join(VAULT or "/root/.claude", "merge-wait.json")
+
+    def send(url, e):
+        code, _ = _engine("POST", "/merge-flow", {"subject": "main is green, retry %s" % url, "prUrl": url, "job": e.get("job") or "main-lamp"})
+        if code not in (200, 201):
+            raise RuntimeError("流程引擎回 %s" % code)
+    return main_lamp.Queue(path, _gh_json, send, _main_alarm, say=lambda s: print(s, flush=True))
+
+
+def _lamp_start():
+    """等主線的 PR 每 5 分鐘看一次。MAIN_LAMP_REPOS(逗號分開):這台會自動合的專案。
+    用在兩個地方:第一次啟用時收進開著的 PR、沒有 PR 在等也看主線有沒有紅太久。
+    沒設的話,舊的 PR 沒有人收、主線紅了沒有人叫,所以要說出來,不可以靜靜地沒作用。"""
+    names = [x.strip() for x in os.environ.get("MAIN_LAMP_REPOS", "").split(",") if x.strip()]
+    bad = [x for x in names if not re.fullmatch(r"[\w.-]+/[\w.-]+", x)]
+    repos = [x for x in names if x not in bad]
+    if bad or not repos:
+        why = "看不懂:%s" % ", ".join(bad) if bad else "一個都沒寫"
+        print("[main-gate] ⚠ 專案名單(MAIN_LAMP_REPOS)%s" % why, flush=True)
+        try:
+            _main_alarm("看主線的專案名單有問題", "MAIN_LAMP_REPOS %s。這些專案開著的 PR 不會自己收進來,主線紅太久也不會寄信。" % why)
+        except Exception as e:                                   # noqa: BLE001
+            print("[main-gate] 警報沒送出去:%s" % str(e)[:160], flush=True)
+    else:
+        print("[main-gate] 看著 %d 個專案:%s" % (len(repos), ", ".join(repos)), flush=True)
+    threading.Thread(target=main_lamp.run_forever, daemon=True, name="main-lamp",
+                     args=(_main_queue(), repos, [(r, "main") for r in repos])).start()
+
+
+def _merge_begin(payload):
+    try:
+        _main_queue().begin(payload.get("prUrl"), payload.get("job") or "")
+    except Exception as e:                                       # noqa: BLE001 — 記不進去不擋合併,看完還會再記一次
+        print("[main-gate] 開始時沒有記到:%s" % str(e)[:160], flush=True)
+
+
+def _merge_wait(payload, result):
+    """看完一個 PR:等主線的繼續排、暫時失敗的再試、其他的移出名單。記不進去要說出來:沒記到就沒有人會再看它。"""
+    if not isinstance(result, dict):
+        result = {"reason": "沒有答案", "waitRetry": True}
+    base, retry, person = result.pop("waitBase", None), result.pop("waitRetry", False), result.pop("waitPerson", None)
+    try:
+        ok = _main_queue().finish(payload.get("prUrl"), base, result.get("reason") or "", payload.get("job") or "", retry, person)
+    except Exception as e:                                       # noqa: BLE001
+        ok = str(e)[:160]
+    if ok is not True and (base or retry or person):
+        result["reason"] = "%s | ⚠ 沒有排進名單(%s),要有人再送一次" % (result.get("reason"), ok)
 
 
 def _stale_verdict(pr, behind_by, checks):
@@ -11687,6 +12086,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 result = None
                 if task == "merge":
+                    if not STUB:
+                        _merge_begin(payload)
                     # Gemini security gate: blocks only on a fresh review that flags
                     # security concerns; every other case fails open (see gate docs).
                     _ok, _why = gemini_security_gate(payload.get("prUrl", ""))
@@ -11694,6 +12095,8 @@ class Handler(BaseHTTPRequestHandler):
                     if not _ok:
                         block_for_security(payload.get("prUrl", ""), _why)
                         result = {"merged": False, "reason": _why}
+                    if result is None and not STUB:
+                        result = _main_first(payload.get("prUrl", ""))
                 if result is None:
                     result = run_claude(task, payload)
                     if task == "pm-review":
@@ -11703,6 +12106,8 @@ class Handler(BaseHTTPRequestHandler):
                             print("[agent-task-node] 報告沒存成(不影響評審):%s" % str(e)[:200], flush=True)
                     if task == "merge" and not STUB:   # 測試模式不碰真的 GitHub
                         result = server_merge(payload.get("prUrl", ""), result)
+                if task == "merge" and not STUB:
+                    _merge_wait(payload, result)
             try:
                 _account(task, payload, result)
             except Exception as ge:  # the alarm must never break a task response
@@ -11735,11 +12140,15 @@ class Handler(BaseHTTPRequestHandler):
                 result = dict(result, _usage=_total_usage(payload["_usages"]))
             self._send(200, result)
         except subprocess.TimeoutExpired:
+            if task == "merge" and not STUB:
+                _merge_wait(payload, {"waitRetry": True, "reason": "看太久,時間到"})
             self._send(504, {"error": "task timeout"})
         except RateLimitError as e:
             # distinct 429 so the worker can back off + not burn the instance's retries
-            self._send(429, {"error": str(e), "rate_limited": True})
+            self._send(429, {"error": str(e), "rate_limited": True})   # 工人自己會再送;沒再送的話,名單 30 分鐘後會接手
         except Exception as e:
+            if task == "merge" and not STUB:
+                _merge_wait(payload, {"waitRetry": True, "reason": str(e)[:200]})
             self._send(500, {"error": str(e)})
 
     def log_message(self, fmt, *args):
@@ -11799,6 +12208,7 @@ if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8090"))
     _wall_setup()                   # 3A-1:AGENT_WALL=1 才動作;沒立起來時 AI 工作階段一律不開
     threading.Thread(target=_dind_preload, daemon=True, name="dind-preload").start()
+    _lamp_start()
     print(f"[agent-task-node] listening on :{port} (claude={CLAUDE})", flush=True)
     _announce_optional_capabilities()
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()

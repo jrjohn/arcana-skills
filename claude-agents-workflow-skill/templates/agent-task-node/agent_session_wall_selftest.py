@@ -41,7 +41,7 @@ open(SOCK, "w").close()
 os.environ.update(FAKE)
 os.environ.update({"AGENT_WALL": "1", "CLAUDE_CODE_OAUTH_TOKEN": AI_TOKEN, "WORK_ROOT": WORK,
                    "AGENT_DIND_SOCK": SOCK, "AGENT_DIND_HOST": "agent-dind", "PROJECT_MEMORY": "0",
-                   "SCENARIO_AUTOFILL": "1", "STUB": ""})
+                   "SCENARIO_AUTOFILL": "1", "STUB": "", "AGENT_CONFIG_ROOT": os.path.join(WORK, "cfg")})
 os.environ.pop("CONSOLE_DIR", None)
 os.environ.pop("AGENT_CLAUDE_GH_TOKEN", None)
 SRV = os.environ.get("SERVER_PY", os.path.join(D, "server.py"))
@@ -110,6 +110,11 @@ if has("_ipt"):
     m._wall_resolve = lambda h: RESOLVE.get(h)
     m._wall_ids = lambda: (1001, 1001, 1002)
     m._SETPRIV = sys.executable          # 只要「存在」;不會真的執行
+# 放紀錄的地方要真的換身分才驗得到 —— 那在 vault_selftest.py(容器裡、root)。這裡只看有沒有接上。
+VAULT_SAYS = [""]
+m._vault_problem = lambda: VAULT_SAYS[0]
+m._session_save = lambda cfg, piid: 0
+m.os.chown = lambda *a, **k: None
 
 # ── A. 規則求值器 ─────────────────────────────────────────────────────────────────
 def verdict(rules, dst, port, proto="tcp", out_if="eth0", gid=1001, chains=None):
@@ -209,6 +214,14 @@ if has("_wall_setup"):
     check("AGENT_WALL 規則數 = _wall_rules()", len(IPT.t[False]["AGENT_WALL"]) == len(m._wall_rules()))
     check("agent-dind 的位址寫進動態放行", ["-d", "172.30.9.2/32", "-j", "ACCEPT"] in IPT.t[False]["AGENT_WALL_DYN"])
     check("IPv6 也接上(只留回應與 lo)", any(r[-1] == "AGENT_WALL6" for r in IPT.t[True]["OUTPUT"]))
+    VAULT_SAYS[0] = "AI 碰得到放紀錄的地方"
+    os.geteuid = lambda: 0
+    try:
+        up1, why1 = m._wall_setup()
+    finally:
+        os.geteuid = real_geteuid
+    check("放紀錄的地方 AI 碰得到 → 判 down(%s)" % why1, not up1 and "AI 碰得到" in why1)
+    VAULT_SAYS[0] = ""
     # 失敗:加規則就報錯
     bad = FakeIPT()
     bad.fail = lambda args, v6: args[0] == "-A" and args[1] == "AGENT_WALL"
@@ -276,7 +289,8 @@ check("有 Claude 的 token", env.get("CLAUDE_CODE_OAUTH_TOKEN") == AI_TOKEN)
 check("HOME 是 claude-agent 自己的、不是 /root", env.get("HOME") and not env["HOME"].startswith("/root"))
 check("DOCKER_HOST 指向 AI 自己的 docker(agent-dind)", env.get("DOCKER_HOST") == "unix://" + SOCK)
 check("CLAUDE_CONFIG_DIR 是這個實例的(不是 /root/.claude)", (env.get("CLAUDE_CONFIG_DIR") or "").startswith(WORK))
-extra = sorted(set(env) - set(getattr(m, "_WALL_ENV_KEEP", ())) - {"HOME", "USER", "LOGNAME", "DOCKER_HOST", "CLAUDE_CONFIG_DIR", "IS_SANDBOX"})
+check("有流程編號(docker 守門員要用)", env.get("ARCANA_PIID") == "pi-selftest")
+extra = sorted(set(env) - set(getattr(m, "_WALL_ENV_KEEP", ())) - {"HOME", "USER", "LOGNAME", "DOCKER_HOST", "CLAUDE_CONFIG_DIR", "IS_SANDBOX", "ARCANA_PIID"})
 check("環境只有白名單裡的(多出:%s)" % (extra or "無"), not extra)
 os.environ["AGENT_CLAUDE_GH_TOKEN"] = AI_GH
 call, err = claude_call({"_piid": "pi-selftest", "_node": "PmReview"})

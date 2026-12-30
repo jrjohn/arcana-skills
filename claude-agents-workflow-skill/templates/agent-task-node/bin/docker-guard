@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""AI 用的 `docker` 指令前面的守門員。真的 docker 在後面,看的指令(ps、logs…)原樣放行。
+
+擋三件不小心會發生的事:
+  1. 同時跑兩份考試 —— 測試環境(service-test 那份 compose)的編譯與考試、容器裡的編譯工具,一次只准一份。
+     換容器名、專案名、只跑一部分,都算一份。
+  2. 清場清到別輪的東西 —— 開的東西自動貼上流程編號;停、刪只准動有自己編號的。
+     沒有編號的(考題自己開的、以前留下的)不刪,說出名字就好。
+  3. 整批清掉(prune)。
+
+讀不到流程編號,或守門員自己出錯:開、停、刪都拒絕並說原因;看的照常。
+這是防呆,不是安全邊界:安全邊界是隔離的 dockerd 和網路牆。
+
+環境變數:ARCANA_PIID(流程編號)、ARCANA_REAL_DOCKER、ARCANA_EXAM_LOCK(自檢用)。
+"""
+import fcntl, json, os, re, signal, subprocess, sys, tempfile
+
+REAL = os.environ.get("ARCANA_REAL_DOCKER", "/usr/local/bin/docker")
+LOCK = os.environ.get("ARCANA_EXAM_LOCK", "/tmp/arcana-exam.lock")
+LABEL = "arcana.piid"
+REFUSED = 75
+
+GROUPS = {"container", "image", "volume", "network", "system", "builder", "buildx", "context", "manifest", "plugin", "compose"}
+LOOK = {"ps", "logs", "inspect", "images", "stats", "top", "info", "version", "port", "diff", "events", "search",
+        "history", "ls", "list", "df", "du", "wait", "help", "config", "convert", "show"}
+# 不會碰到別人的容器、也不會跑考試的。
+PASS = {"cp", "pull", "save", "tag", "login", "logout", "attach"}
+TOUCH = {"rm", "stop", "kill", "restart", "start", "pause", "unpause", "update", "rename", "remove"}
+# 全域選項裡後面要接一個值的。
+GLOBAL_VALUE = {"--config", "-c", "--context", "-H", "--host", "-l", "--log-level", "--tlscacert", "--tlscert", "--tlskey"}
+COMPOSE_VALUE = {"-f", "--file", "-p", "--project-name", "--profile", "--env-file", "--project-directory", "--ansi", "--parallel", "--progress"}
+RUN_VALUE = {"-e", "--env", "-v", "--volume", "-w", "--workdir", "-u", "--user", "--name", "--network", "--net", "--entrypoint",
+             "-p", "--publish", "-l", "--label", "--env-file", "--mount", "-m", "--memory", "--cpus", "--tmpfs", "--add-host",
+             "-h", "--hostname", "--platform", "--pull", "--volumes-from", "--restart", "--cap-add", "--cap-drop",
+             "--security-opt", "--ulimit", "--shm-size", "--memory-swap", "--ip", "--link", "--log-driver", "--log-opt",
+             "--cidfile", "--detach-keys", "--device", "--dns", "--expose", "--gpus", "--group-add", "--health-cmd", "--init-path",
+             "--ipc", "--network-alias", "--pid", "--pids-limit", "--runtime", "--stop-signal", "--stop-timeout", "--sysctl",
+             "--userns", "--cgroupns", "--cpuset-cpus", "--cpu-shares", "-c", "-a", "--attach"}
+# 會吃滿記憶體的工具。看的是整行指令,所以包在 `sh -c` 裡也認得;`cargo --version` 這種不算。
+HEAVY = re.compile(r"(?:^|[\s/;&|(\"'=])(?:cargo\s+(?!--version|metadata|tree|fmt)\S|rustc\s+(?!--version|-V)\S|mvnw?\s+(?!--version|-v)\S|gradlew?\s+\S"
+                   r"|go\s+(?:build|test|vet)|npm\s+(?:test|run|ci|install)|service-test\.sh|exam\.mjs|pytest)")
+# 容器裡真的在跑的:換了容器名、放到背景、包進自己寫的腳本,都看得到。
+RUNNING = re.compile(r"(?:^|[\s/])(?:cargo|rustc|cargo-llvm-cov|cargo-clippy|clippy-driver|collect2|ld|ld\.lld|cc1|cc1plus|mvn|gradle)(?:\s|$)"
+                     r"|org\.codehaus\.plexus\.classworlds|service-test\.sh|exam\.mjs")
+
+
+class No(Exception):
+    pass
+
+
+def out(*args, check=True):
+    r = subprocess.run([REAL, *args], capture_output=True, text=True, timeout=60)
+    if check and r.returncode != 0:
+        raise No("查不到現在的狀況(%s):%s" % (" ".join(args[:3]), (r.stderr or "").strip()[-200:]))
+    return r.stdout
+
+
+def split(args, takes_value):
+    """(前面的選項, 剩下的)。第一個不是選項的字就停。"""
+    i = 0
+    while i < len(args) and args[i].startswith("-") and args[i] != "--":
+        i += 2 if args[i] in takes_value and "=" not in args[i] else 1
+    return args[:i], args[i:]
+
+
+def me():
+    piid = os.environ.get("ARCANA_PIID", "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9-]{8,64}", piid):
+        raise No("讀不到流程編號(ARCANA_PIID),不能開、停、刪任何東西")
+    return piid
+
+
+def names(rest, takes_value=()):
+    """指令後面的名字,略過選項。"""
+    found, i = [], 0
+    while i < len(rest):
+        if rest[i].startswith("-"):
+            i += 2 if rest[i] in takes_value else 1
+        else:
+            found.append(rest[i]); i += 1
+    return found
+
+
+def owner(kind, name):
+    """這個東西的流程編號;沒貼的是空字串;沒有這個東西是 None。"""
+    r = subprocess.run([REAL, kind, "inspect", name], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        if "no such" in (r.stderr or "").lower() or "not found" in (r.stderr or "").lower():
+            return None
+        raise No("查不到 %s 是誰的" % name)
+    d = json.loads(r.stdout)[0]
+    labels = (d.get("Config") or {}).get("Labels") if kind == "container" else d.get("Labels")
+    return (labels or {}).get(LABEL, "")
+
+
+def only_mine(kind, targets):
+    mine, bad = me(), []
+    for t in targets:
+        o = owner(kind, t)
+        if o is not None and o != mine:
+            bad.append("%s(%s)" % (t, "沒有編號" if not o else "流程 " + o[:8]))
+    if bad:
+        raise No("只能動自己這一輪開的。這些不是,留著不要動:%s" % "、".join(bad))
+
+
+def project_containers(project):
+    ids = out("ps", "-aq", "--filter", "label=com.docker.compose.project=" + project).split()
+    return ids
+
+
+def is_exam(config):
+    """這份 compose 是不是考試環境。看內容,不看檔名:複製一份改名也算。"""
+    for s in (config.get("services") or {}).values():
+        build = s.get("build") or {}
+        text = json.dumps([build.get("dockerfile"), s.get("command"), s.get("entrypoint")])
+        if "service-test" in text or HEAVY.search(text):
+            return True
+    return False
+
+
+def busy_containers():
+    found = []
+    for line in out("ps", "--format", "{{.ID}} {{.Names}}").splitlines():
+        cid, _, name = line.partition(" ")
+        # 不指定 ps 欄位:有的映像沒有 ps,docker top 用的是主機的。
+        r = subprocess.run([REAL, "top", cid, "-eo", "pid,args"], capture_output=True, text=True, timeout=60)
+        if r.returncode == 0 and any(RUNNING.search(l) for l in r.stdout.splitlines()[1:]):
+            found.append(name)
+    return found
+
+
+def take_turn():
+    """拿到考試的位子;拿不到就說誰在用。回檔案物件,要一直留著。"""
+    f = open(LOCK, "a+")
+    try:
+        os.chmod(LOCK, 0o666)
+    except OSError:
+        pass
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        f.seek(0)
+        raise No("已經有一份考試在跑(%s)。隔離 docker 的記憶體只夠一份。先看那一份的結果,不要再開。" % (f.read(200).strip() or "不知道是誰"))
+    busy = busy_containers()
+    if busy:
+        raise No("容器 %s 裡還在編譯或考試。隔離 docker 的記憶體只夠一份。等它做完,或先停掉你自己開的那一個。" % "、".join(busy))
+    f.truncate(0)
+    f.write(" ".join(sys.argv[1:])[:160]); f.flush()
+    return f
+
+
+def go(args, turn=None):
+    if turn is None:
+        os.execv(REAL, [REAL, *args])
+    os.set_inheritable(turn.fileno(), False)
+    child = subprocess.Popen([REAL, *args])
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, lambda n, _: child.send_signal(n))
+    code = child.wait()
+    turn.truncate(0)
+    sys.exit(code if code >= 0 else 128 - code)
+
+
+def compose(front, args):
+    opts, rest = split(args, COMPOSE_VALUE)
+    verb = rest[0] if rest else "help"
+    if verb in LOOK or "--help" in rest:
+        go(front + ["compose"] + args)
+    if verb in PASS:
+        go(front + ["compose"] + args)
+    piid = me()
+    config = json.loads(out(*front, "compose", *opts, "config", "--format", "json"))
+    project = config["name"]
+    exam = is_exam(config)
+    line = " ".join(rest)
+    if verb == "exec":
+        go(front + ["compose"] + args, take_turn() if exam and HEAVY.search(line) else None)
+    if verb not in {"up", "run", "build", "create", "down", "rm", "stop", "kill", "restart", "start", "pause", "unpause"}:
+        raise No("不認得 docker compose %s,先不放行" % verb)
+    if verb != "build":
+        only_mine("container", project_containers(project))
+    shared = [v.get("name") or k for k, v in (config.get("volumes") or {}).items() if not (v or {}).get("external")]
+    if verb in {"down", "rm"} and any(a in {"-v", "--volumes"} or re.fullmatch(r"-[a-z]*v[a-z]*", a) for a in rest[1:]):
+        try:
+            only_mine("volume", shared if verb == "down" else [])
+        except No as e:
+            raise No("%s。拿掉 -v 再試:共用的編譯快取不可以刪。" % e)
+    if verb == "down" and "--rmi" in line:
+        raise No("映像不刪,拿掉 --rmi")
+    extra = []
+    if verb in {"up", "run", "create"}:
+        # compose 沒有「全部貼標籤」的選項,所以多疊一份只有標籤的檔。
+        mark = {"labels": {LABEL: piid}}
+        def new(kind, table):
+            made = {}
+            for key, v in (table or {}).items():
+                name = (v or {}).get("name") or "%s_%s" % (project, key)
+                # 已經有的 volume 不可以換標籤:compose 會想重建它,裡面的快取就沒了。
+                if not (v or {}).get("external") and name.startswith(project + "_") and owner(kind, name) in (None, piid):
+                    made[key] = mark
+            return made
+        over = {"services": {k: mark for k in config["services"]},
+                "networks": new("network", config.get("networks")), "volumes": new("volume", config.get("volumes"))}
+        files = [a for i, a in enumerate(opts) if i and opts[i - 1] in {"-f", "--file"}] + [a.split("=", 1)[1] for a in opts if a.startswith("--file=")]
+        if not files:
+            listed = json.loads(out(*front, "compose", *opts, "config", "--format", "json", "--no-interpolate", check=False) or "{}")
+            files = next(([os.path.join(d, n)] for d in [os.getcwd()] for n in
+                          ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml") if os.path.exists(os.path.join(d, n))), [])
+            if not files or not listed:
+                raise No("請用 -f 寫明是哪一份 compose")
+            extra += ["-f", files[0]]
+        tmp = tempfile.NamedTemporaryFile("w", prefix="arcana-label-", suffix=".json", delete=False)
+        json.dump(over, tmp); tmp.close()
+        extra += ["-f", tmp.name]
+    # `up` 只開資料庫這類不用編譯的,不算考試。沒寫開哪些就是全部。
+    built = {k for k, v in config["services"].items() if v.get("build")}
+    asked = set(rest[1:]) & set(config["services"])
+    heavy = exam and (verb in {"run", "build"} or (verb in {"up", "create"} and bool(built & asked or not asked)))
+    turn = take_turn() if heavy else None
+    go(front + ["compose"] + opts + extra + rest, turn)
+
+
+def main(argv):
+    front, rest = split(argv, GLOBAL_VALUE)
+    if not rest:
+        go(argv)
+    verb, tail, kind = rest[0], rest[1:], "container"
+    if verb == "compose":
+        return compose(front, tail)
+    head = [verb]
+    if verb in GROUPS:
+        kind = verb
+        if not tail:
+            go(argv)
+        head, verb, tail = [verb, tail[0]], tail[0], tail[1:]
+    if "--help" in tail[:1]:
+        go(argv)
+    if kind in {"buildx", "builder"} and verb == "history":
+        raise No("buildx history 會讓這個版本的 dockerd 當掉")
+    if verb in LOOK:
+        go(argv)
+    if any(a in {"-H", "--host", "-c", "--context"} or a.startswith(("--host=", "--context=", "-H")) for a in front):
+        raise No("不可以換到別的 docker")
+    if verb == "prune":
+        raise No("prune 會清掉別輪的東西。請用名字刪自己開的。")
+    if kind in {"container", "volume", "network"} and verb in TOUCH:
+        only_mine(kind, names(tail, {"-t", "--time", "--signal", "-s", "--timeout"} if verb in {"stop", "kill", "restart"} else
+                              RUN_VALUE if verb == "update" else ())[:1 if verb == "rename" else None])
+        go(argv)
+    if verb in {"rmi"} or (kind == "image" and verb in {"rm", "remove"}):
+        raise No("映像不刪:別輪還要用,而且分不出是誰的")
+    if kind in {"volume", "network"} and verb == "create":
+        go(front + head + ["--label", "%s=%s" % (LABEL, me())] + tail)
+    if kind == "network" and verb in {"connect", "disconnect"}:
+        only_mine("container", names(tail, {"--alias", "--ip", "--link"})[1:])
+        go(argv)
+    if kind == "container" and verb in {"run", "create"}:
+        piid = me()
+        heavy = bool(HEAVY.search(" ".join(split(tail, RUN_VALUE)[1][1:])))
+        go(front + head + ["--label", "%s=%s" % (LABEL, piid)] + tail, take_turn() if heavy else None)
+    if kind == "container" and verb == "exec":
+        me()
+        go(argv, take_turn() if HEAVY.search(" ".join(tail)) else None)
+    if verb in {"build", "bake"} or (kind == "image" and verb == "build"):
+        me()
+        go(argv, take_turn() if "service-test" in " ".join(tail) else None)
+    if verb in PASS or (kind == "image" and verb in {"load", "import"}) or verb in {"load", "import"}:
+        me()
+        go(argv)
+    raise No("不認得 docker %s,先不放行" % " ".join(head))
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except No as e:
+        print("docker 守門員:%s" % e, file=sys.stderr)
+        sys.exit(REFUSED)
+    except Exception as e:                       # noqa: BLE001 —— 自己壞掉時寧可不放行
+        print("docker 守門員自己出錯(%s: %s),這個指令沒有執行。ps、logs 還可以用。" % (type(e).__name__, e), file=sys.stderr)
+        sys.exit(REFUSED)
