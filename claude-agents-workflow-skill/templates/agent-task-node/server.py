@@ -10208,13 +10208,14 @@ def _git_out(run, wd, *args, ok=(0,)):
 
 
 def _exam_changes(run, wd, base_ref, head_ref):
-    """這個 PR 動到哪些舊考題(exam_guard.changes)。從分出去的那一點比起,主線後來的修改不算在它頭上。"""
+    """這個 PR 動到哪些舊考題、哪些決定過不過的檔(exam_guard.changes)。從分出去的那一點比起,主線後來的修改不算在它頭上。"""
     fork = _git_out(run, wd, "merge-base", base_ref, head_ref).strip()
     if not fork:
         raise RuntimeError("找不到分出去的那一點")
-    return exam_guard.changes(_git_out(run, wd, "diff", "-U0", "--no-renames", fork, head_ref),
-                              lambda p: _git_out(run, wd, "show", "%s:%s" % (fork, p)),
-                              lambda p: _git_out(run, wd, "show", "%s:%s" % (head_ref, p)))
+    old = lambda p: _git_out(run, wd, "show", "%s:%s" % (fork, p))
+    judge = exam_guard.judges(_git_out(run, wd, "ls-tree", "-r", "--name-only", fork).splitlines(), old)
+    return exam_guard.changes(_git_out(run, wd, "diff", "-U0", "--no-renames", fork, head_ref), old,
+                              lambda p: _git_out(run, wd, "show", "%s:%s" % (head_ref, p)), judge)
 
 
 def _rust_exams(run, wd, ref):
@@ -11622,7 +11623,7 @@ def server_merge(pr_url, judged, gh=None, exams=None):
         if _REVIEW_LAMP not in green:
             touched = (exams or _exam_review)(repo, (pr.get("base") or {}).get("ref") or "main", sha)
             if touched:
-                return done(False, "Not merged: 舊考題有 %d 處被動過,要有人看過(%s 的燈變綠)才合:%s"
+                return done(False, "Not merged: 舊考題或判斷過不過的檔有 %d 處被動過,要有人看過(%s 的燈變綠)才合:%s"
                             % (len(touched), _REVIEW_LAMP, ";".join(touched[:10])), person=sha)
         # UNSTABLE = 上面兩份清單以外還有檢查(別的 GitHub App)沒過。
         if str(pr.get("mergeable_state") or "") != "clean":

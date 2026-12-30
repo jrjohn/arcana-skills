@@ -45,6 +45,7 @@ def product(folder, name="1"):
     put(".arcana/project.json", json.dumps({"test": {"service": {"compose": "app/c.yml", "service": "test", "lcov": "/app/coverage/lcov.info"}},
                                             "ci": {"expected": ["ci/x"]}, "archQube": {"targets": [{"dir": "app", "framework": "rust"}]}}))
     put("app/c.yml", "services: {}\n")
+    put("Jenkinsfile", "pipeline {\n  sh 'ci/poc-source.sh'\n}\n")
     put("app/tests/old.rs", "#[test]\nfn old_one() {\n    assert!(true);\n}\n")
     put("app/other/off.rs", "#[test]\nfn not_here() {\n    assert!(true);\n}\n")           # 這個產品本來就不跑的考題
     put("scripts/spec-trace.py", TRACE)
