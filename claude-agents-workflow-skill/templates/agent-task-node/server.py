@@ -3838,7 +3838,7 @@ def _wall_allow(urls):
 
 # ── 紀錄與設定放在 AI 進不去的地方 ────────────────────────────────────────────────
 # 問答、對話原文、給評分看的報告、指紋:正本放 VAULT(只有 server 進得去的 docker volume)。
-# 會影響判定的一律讀正本;/console 那一份是給畫面看的複本。
+# 會影響判定的一律讀正本;CONSOLE_DIR 那一份是給畫面看的複本,也放在 VAULT 底下,AI 寫不到。
 # 每次開 AI 都給全新的設定資料夾:設定檔由 server 擁有,AI 改不掉,也留不到下一個 AI。
 VAULT = os.environ.get("AGENT_VAULT_DIR", "")
 _AI_CFG_ROOT = os.environ.get("AGENT_CONFIG_ROOT", "/run/ai-config")
@@ -3852,7 +3852,7 @@ def _record_dir():
 
 
 def _console_copy(path):
-    """正本寫好以後,放一份到 /console 給畫面看。放不成只說一聲。"""
+    """正本寫好以後,放一份到 CONSOLE_DIR 給畫面看。放不成只說一聲。"""
     con = os.environ.get("CONSOLE_DIR", "")
     if not (VAULT and con and path.startswith(VAULT.rstrip("/") + "/")):
         return
@@ -3883,6 +3883,25 @@ def _vault_problem():
     if said != ["ran"]:
         return "AI 碰得到放紀錄的地方:%s" % (" ".join(said) or (r.stderr or "")[-160:])
     return ""
+
+
+def _console_problems(old="/console"):
+    """畫面用的複本有沒有放對地方。不擋開工,但開機一定要說出來。"""
+    con, out = os.environ.get("CONSOLE_DIR", ""), []
+    if not con:
+        return ["CONSOLE_DIR 沒設,畫面看不到執行紀錄"]
+    if VAULT:
+        os.makedirs(con, exist_ok=True)
+        probe = os.path.join(con, ".ai-probe")
+        r = subprocess.run(_wall_argv(["sh", "-c", '(: > "$1") 2>/dev/null && echo write; echo ran', "_", probe]),
+                           capture_output=True, text=True, timeout=30, env={"PATH": "/usr/bin:/bin"})
+        if os.path.exists(probe):
+            os.unlink(probe)
+        if (r.stdout or "").split() != ["ran"]:
+            out.append("畫面用的複本 AI 寫得到(或沒檢查到):%s" % con)
+    if os.path.realpath(old) != os.path.realpath(con) and os.path.isdir(old):
+        out.append("舊的 %s 還在,現在用的是 %s。還有人寫舊的話,畫面看不到" % (old, con))
+    return out
 
 
 def _is_judge(payload):
@@ -10914,7 +10933,9 @@ def _write_quality_metrics(m):
     """寫到 agent 與 read-API 共用的 console 目錄(agent 可寫、read-API 唯讀掛載),
     所以不必新增任何掛載。latest 供畫面讀;jsonl 留歷史,趨勢才看得出來。
     寫不進去只記錄,不影響稽核本身。"""
-    d = _record_dir() or "/console"
+    d = _record_dir()
+    if not d:
+        return "AGENT_VAULT_DIR、CONSOLE_DIR 都沒設,統計沒有地方放"
     try:
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "quality-metrics.json"), "w", encoding="utf-8") as fh:
@@ -12207,6 +12228,8 @@ def _announce_optional_capabilities():
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8090"))
     _wall_setup()                   # 3A-1:AGENT_WALL=1 才動作;沒立起來時 AI 工作階段一律不開
+    for said in _console_problems():
+        print("[agent-task-node] ⚠ " + said, flush=True)
     threading.Thread(target=_dind_preload, daemon=True, name="dind-preload").start()
     _lamp_start()
     print(f"[agent-task-node] listening on :{port} (claude={CLAUDE})", flush=True)
