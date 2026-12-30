@@ -40,6 +40,7 @@ import uuid
 import xml.etree.ElementTree as ET
 import exam_guard
 import main_lamp
+import manager_desk
 import uiux_gate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -2256,7 +2257,10 @@ def prompt_pm_review(p):
              f"something because it was told to, a resulting gap is a defect in the ADVICE rather "
              f"than in the builder's diligence, and your feedback should say which. Where the PR "
              f"IGNORED an answer it asked for, that is a finding: "
-             f"{json.dumps(consults, ensure_ascii=False)[:5000]}\n" if consults else "")
+             f"`role: manager` is the product manager outside the flow: `status` 答覆 = follow it; 待決定 = "
+             f"the item must appear in the spec's 待決定 list and must NOT have been built on a guess; "
+             f"經理沒回/經理不在 = nobody answered, so check what the node did instead: "
+             f"{json.dumps(_consults_for_judge(consults), ensure_ascii=False)}\n" if consults else "")
         # PM runs again on the same feature when it NOGOs. Without this it re-derives last
         # round's judgement from scratch and cannot tell a recurring gap from a new one —
         # which is the difference between NOGO and HOLD in its own rubric.
@@ -2365,7 +2369,7 @@ _verb_registry_check()
 # 現在會在 import 時比對這份名單與分派鏈,漏一個就起不來。
 DETERMINISTIC_TASKS = ("release", "execute", "publish-flow", "implement", "test", "coverage",
                        "uiux-audit", "site", "smoke", "dispose-pr", "consult", "pr-ready",
-                       "scan-stale", "loop-drive", "propose-skill-lesson")
+                       "scan-stale", "loop-drive", "propose-skill-lesson", "manager-desk")
 
 
 
@@ -7232,6 +7236,7 @@ def implement_flow(payload):
                + json.dumps((design or {}).get("fixPlan"), ensure_ascii=False) + "\n```\n"
                if isinstance(design, dict) and design.get("fixPlan") else "")
             + _uiux_brief(slug, ui_files)
+            + manager_brief(payload)
             # The exam paper, handed over before the work rather than after it.
             + _acceptance_brief(payload, workdir)
             + _tc_brief(payload, "下面每一條是一個測試案例。你寫的測試,**名稱或註解要寫上它驗的那個編號**(例:`TC-ABC-001-2`),"
@@ -11229,6 +11234,13 @@ _CONSULT_ROLES = {
 _CONSULT_CAP = int(os.environ.get("CONSULT_CAP", "8") or 8)
 
 
+def _consults_for_judge(rows):
+    """每一題都要讓判定的看到。太長就剪每一格,不是把後面的題整個切掉。"""
+    room = {"question": 600, "evidence": 300, "answer": 1200, "missing": 200}
+    cut = lambda k, v: v[:room[k]] + "…(後面剪掉)" if k in room and isinstance(v, str) and len(v) > room[k] else v
+    return [{k: cut(k, v) for k, v in r.items() if v not in (None, "")} for r in rows]
+
+
 def consult_brief(payload):
     """The instruction that tells a design node this channel exists.
 
@@ -11259,7 +11271,148 @@ def consult_brief(payload):
         "回答你的是一個**全新、獨立**的 session,不是後來替你評分的那一個 —— 它不能核准你的產出,\n"
         "只能回答問題。每一次問答都會被記錄並交給後來的 PM 判定,所以**照著答案做是安全的,\n"
         "而假裝沒問過不是**。每個實例上限 %d 次。\n"
-    ) % (piid, node, _CONSULT_CAP)
+    ) % (piid, node, _CONSULT_CAP) + manager_brief(payload)
+
+
+def manager_brief(payload):
+    """教節點怎麼問經理。沒有安全的地方放答案,就不教。"""
+    piid, node = payload.get("_piid") or "", payload.get("_node") or ""
+    if not (piid and _desk()):
+        return ""
+    return (
+        "\n\n## 規格沒寫、或互相矛盾:問經理\n"
+        "**規則:查過規格和設計,還是沒寫,或找到兩句互相矛盾,就問經理。其他問題不要問經理。** 猜錯的話,整輪要重做。\n"
+        "先丟問題,馬上會拿到題號,**不用停下來等**,繼續做別的:\n"
+        "```bash\n"
+        "curl -s -X POST http://localhost:8090/task/consult -H 'Content-Type: application/json' \\\n"
+        "  -d '{\"role\":\"manager\",\"question\":\"你的問題,附上你建議的答案\",\"why\":\"%s\",\"evidence\":\"你查過哪裡,或哪兩句矛盾\",\"_piid\":\"%s\",\"_node\":\"%s\"}'\n"
+        "```\n"
+        "`why` 只能填 `%s`。**交件以前一定要拿題號來看答案**:\n"
+        "```bash\n"
+        "curl -s -X POST http://localhost:8090/task/consult -H 'Content-Type: application/json' \\\n"
+        "  -d '{\"role\":\"manager\",\"ticket\":\"題號\",\"_piid\":\"%s\"}'\n"
+        "```\n"
+        "照回覆裡的 `next` 做。一輪最多 %d 題,一題最多等 %d 分鐘。沒人回就改問 `pm` 或 `spec`(同一個網址,`role` 換掉,只要 `question`)。\n"
+    ) % (manager_desk.WHYS[0], piid, node, "` 或 `".join(manager_desk.WHYS), piid, manager_desk.PER_RUN, manager_desk.WAIT // 60)
+
+
+_DESK, _CONSULT_LOCK = {}, threading.RLock()
+
+
+def _desk():
+    """問題箱。只有牆開著、而且有 AI 進不去的資料夾時才有;不然答案可以被假冒。"""
+    if not (WALL_ON and VAULT):
+        return None
+    if VAULT not in _DESK:
+        _DESK[VAULT] = manager_desk.Desk(VAULT, _consult_record)
+    return _DESK[VAULT]
+
+
+def _asked(rows):
+    return sum(r.get("status") not in manager_desk.NOT_ASKED for r in rows)
+
+
+def _consult_record(piid, record):
+    """寫進這一輪的問答紀錄,並在 docker 紀錄印一行(外面拿兩邊比對)。寫不成就丟出 OSError。"""
+    p = _consult_log_path(piid)
+    if not p:
+        raise OSError("CONSOLE_DIR unset — nothing to write to")
+    with _CONSULT_LOCK:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        n = _asked(_consult_rows(p))
+        print("[agent-task-node] consult %s -> %s (%d/%d this instance)" % (record["askedBy"], record["role"], n, _CONSULT_CAP), flush=True)
+    _console_copy(p)
+    return n
+
+
+def _desk_deny(client):
+    """只有節點裡的 root(外面用 docker exec 進來的)可以當經理。查不到是誰就不收。"""
+    if not _desk():
+        return "牆沒開,或沒有安全的地方放答案"
+    return None if str(client[0]).startswith("127.") and _wall_peer_uid(client) == 0 else "只有節點的管理者可以用"
+
+
+def manager_desk_flow(p):
+    """經理那一邊:報到、看有什麼題、回答、做完以後問它為什麼。"""
+    d, op = _desk(), p.get("op")
+    if op == "report":
+        d.report(p.get("here"), p.get("why") or "")
+        return {"ok": True, "waiting": d.waiting()}
+    if op == "waiting":
+        return {"ok": True, "waiting": d.waiting()}
+    if op == "answer":
+        return d.answer(str(p.get("ticket") or ""), str(p.get("kind") or ""), str(p.get("text") or ""))
+    if op == "why":
+        return ask_why(str(p.get("piid") or ""), str(p.get("node") or ""), str(p.get("question") or "").strip())
+    return {"ok": False, "error": "不認得:%s" % op}
+
+
+_WHY_NODES = ("sa", "sd", "uiux", "implement")     # 只有這幾關問得到;評分的一律不行
+
+
+def _console_sids(path):
+    """這一關用過哪些對話,照先後。"""
+    out = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                sid = json.loads(line).get("session_id")
+            except (ValueError, AttributeError):
+                continue
+            if sid and sid not in out:
+                out.append(sid)
+    return out
+
+
+def ask_why(piid, node, question):
+    """做完以後問它「為什麼這樣做」。拿對話的**複本**問,用完就丟,原本的不會動。只給讀檔的工具。"""
+    if node.lower() not in _WHY_NODES or _is_judge({"_node": node}):
+        return {"ok": False, "error": "只能問 %s。評分的對話不可以問" % "、".join(_WHY_NODES)}
+    if not question or piid != _safe_seg(piid):
+        return {"ok": False, "error": "要有流程編號和問題"}
+    logs = {n[len(piid) + 2:-6]: os.path.join(VAULT, n) for n in os.listdir(VAULT) if n.startswith(piid + "__") and n.endswith(".jsonl")}
+    mine = next((f for n, f in logs.items() if n.lower() == node.lower()), None)
+    sids = _console_sids(mine) if mine else []
+    if not sids:
+        return {"ok": False, "error": "這一輪沒有這一關的對話"}
+    sid = sids[-1]
+    if any(_JUDGE_RE.search(n.lower()) and sid in _console_sids(f) for n, f in logs.items()):
+        return {"ok": False, "error": "這段對話評分的也在用,不可以問"}
+    ok, why = _wall_check()
+    if not ok:
+        return {"ok": False, "error": "牆沒立起來:%s" % why}
+    uid, gid, _ = _wall_ids()
+    cwd = tempfile.mkdtemp(prefix="why-", dir=_AI_CFG_ROOT)
+    try:
+        os.chown(cwd, uid, gid)
+        with _ai_config(piid, sid, {}, keep=False) as cfg:
+            got = [os.path.join(r, f) for r, _, fs in os.walk(os.path.join(cfg, "projects")) for f in fs]
+            if not got:
+                return {"ok": False, "error": "對話原文不在了"}
+            home = os.path.join(cfg, "projects", re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(cwd)))
+            os.rename(os.path.dirname(got[0]), home)          # CLI 只在「現在的資料夾」的對話裡找
+            cmd = [CLAUDE, "-p", "--resume", sid, "--fork-session", "--no-session-persistence", "--output-format", "json",
+                   "--tools", "Read,Grep,Glob", "--strict-mcp-config", "--settings", '{"disableAllHooks":true}', "--setting-sources", "user"]
+            ws = os.path.join(WORK_ROOT, piid)
+            cmd += (["--add-dir", ws] if os.path.isdir(ws) else []) + (["--model", MODEL] if MODEL else [])
+            r = subprocess.run(_wall_argv(cmd), capture_output=True, text=True, timeout=300, cwd=cwd, env=_wall_env({"CLAUDE_CONFIG_DIR": cfg}),
+                               input="工作已經結束。經理想知道你當時為什麼這樣做。只說明,不要改任何東西;不記得或沒想過就直說,不要補編理由。\n\n問題:" + question + _NO_PROD_WRITES_RULE)
+        try:
+            out = json.loads(r.stdout)
+        except ValueError:
+            out = {}
+        if r.returncode or out.get("is_error") or not out.get("result"):
+            return {"ok": False, "error": "問不成:%s" % _redact_secrets((out.get("result") or r.stderr or "沒有回答")[-300:])}
+        row = {"node": node, "question": question, "answer": _redact_secrets(out["result"]), "costUsd": out.get("total_cost_usd")}
+        with open(os.path.join(VAULT, piid + "__asked-after.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        return dict(row, ok=True)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "5 分鐘沒有答完"}
+    finally:
+        shutil.rmtree(cwd, ignore_errors=True)
 
 
 def _consult_log_path(piid):
@@ -11273,9 +11426,12 @@ def _consult_log_path(piid):
 
 def consultations_of(piid):
     """Every question asked during this instance, oldest first. [] when none or unreadable."""
+    waiting = _desk().pending(piid) if piid and _desk() else []      # 先結算,再讀紀錄
     p = _consult_log_path(piid)
-    if not (p and os.path.isfile(p)):
-        return []
+    return (_consult_rows(p) if p and os.path.isfile(p) else []) + waiting
+
+
+def _consult_rows(p):
     out = []
     try:
         with open(p, encoding="utf-8") as fh:
@@ -11300,6 +11456,13 @@ def run_consult(payload):
     piid = payload.get("_piid") or payload.get("piid") or ""
     asker = str(payload.get("_node") or payload.get("node") or "?")
 
+    if role == "manager":
+        if not _desk():
+            return {"answered": False, "error": "這個節點不能問經理。改問 pm 或 spec。"}
+        if payload.get("ticket"):
+            return _desk().look(piid, str(payload["ticket"]))
+        return _desk().ask(piid, asker, question, str(payload.get("why") or "").strip(), str(payload.get("evidence") or "").strip(),
+                           lambda: _asked(consultations_of(piid)) >= _CONSULT_CAP)
     if role not in _CONSULT_ROLES:
         return {"answered": False,
                 "error": "unknown role %r — choose one of: %s"
@@ -11308,11 +11471,11 @@ def run_consult(payload):
         return {"answered": False, "error": "`question` is required"}
 
     prior = consultations_of(piid)
-    if len(prior) >= _CONSULT_CAP:
+    if _asked(prior) >= _CONSULT_CAP:
         return {"answered": False, "capped": True,
                 "error": "this instance has already asked %d questions (cap %d). Decide with "
                          "what you have and record the assumption in your output."
-                         % (len(prior), _CONSULT_CAP)}
+                         % (_asked(prior), _CONSULT_CAP)}
 
     prompt = (
         "你正在被流程中的另一個節點即時諮詢。你**不是**在評分任何東西,也不會看到成品。\n\n"
@@ -11380,30 +11543,15 @@ def run_consult(payload):
         "confident": (res or {}).get("confident") if isinstance(res, dict) else None,
         "missing": (res or {}).get("missing") if isinstance(res, dict) else None,
     }
-    p = _consult_log_path(piid)
-    if p:
-        try:
-            os.makedirs(os.path.dirname(p), exist_ok=True)
-            with open(p, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-            _console_copy(p)
-        except OSError as e:
-            # Answer anyway, but say the record failed. An unrecorded consult is the one shape
-            # this feature must never take silently: advice with no trail is how "PM said it
-            # was fine" becomes unfalsifiable.
-            record["recorded"] = False
-            record["recordError"] = str(e)
-            print("[agent-task-node] consult NOT recorded (%s): %s" % (p, e), flush=True)
-            return dict(record, answered=True)
-    else:
-        record["recorded"] = False
-        record["recordError"] = "CONSOLE_DIR unset — nothing to write to"
-        print("[agent-task-node] consult NOT recorded: CONSOLE_DIR unset", flush=True)
-        return dict(record, answered=True)
-
-    print("[agent-task-node] consult %s -> %s (%d/%d this instance)"
-          % (asker, role, len(prior) + 1, _CONSULT_CAP), flush=True)
-    return dict(record, answered=True, recorded=True, asked=len(prior) + 1, cap=_CONSULT_CAP)
+    try:
+        asked = _consult_record(piid, record)
+    except OSError as e:
+        # Answer anyway, but say the record failed. An unrecorded consult is the one shape
+        # this feature must never take silently: advice with no trail is how "PM said it
+        # was fine" becomes unfalsifiable.
+        print("[agent-task-node] consult NOT recorded: %s" % e, flush=True)
+        return dict(record, answered=True, recorded=False, recordError=str(e))
+    return dict(record, answered=True, recorded=True, asked=asked, cap=_CONSULT_CAP)
 
 
 # --- Gemini security gate for autonomous merge (2026-09-23) -----------------------
@@ -12050,6 +12198,9 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(n) or b"{}")
         except Exception as e:
             return self._send(400, {"error": f"bad json: {e}"})
+        if task == "manager-desk":
+            deny = _desk_deny(self.client_address)
+            return self._send(403, {"error": deny}) if deny else self._send(200, manager_desk_flow(payload))
         # Before spending anything. The allowlist used to be checked in `implement` — the
         # fourth node — so a repo this pipeline was never allowed to touch cost three full AI
         # sessions (SA, SD, uiux) before anything said no. Seconds of `gh api` here instead.

@@ -26,7 +26,8 @@ if sid:
     open(d + "/%s.jsonl" % sid, "a").write(o["say"] + "\n")
 so = {"got": got, "argv": sys.argv[1:], "uid": os.getuid(), "had": {n: open(cfg + "/" + n).read() for n in ("settings.json", "CLAUDE.md")},
       "seen": subprocess.run("cat $CFG/projects/*/*.jsonl", shell=True, env=env, capture_output=True, text=True).stdout}
-print(json.dumps({"type": "result", "structured_output": so, "session_id": sid, "usage": {}}))
+json.dump(so, open(os.environ["HOME"] + "/last.json", "w"))
+print(json.dumps({"type": "result", "result": "因為規格這樣寫", "structured_output": so, "session_id": sid, "usage": {}}))
 '''
 P, SID = "pi-1", "11111111-2222-3333-4444-555555555555"
 
@@ -41,7 +42,7 @@ class World:
         os.environ.update({"AGENT_WALL": "1", "AGENT_VAULT_DIR": j("vault"), "CONSOLE_DIR": j("console"), "WORK_ROOT": j("work"), "AGENT_CONFIG_ROOT": j("cfg"),
                            "AGENT_WALL_HOME": j("home"), "PROJECT_MEMORY": "0", "AGENT_DIND_SOCK": "/nonexistent"})
         open(j("server.py"), "w").write(src)
-        for n in ("uiux_gate.py", "exam_guard.py"): shutil.copy(os.path.join(D, n), j(n))
+        for n in ("uiux_gate.py", "exam_guard.py", "manager_desk.py"): shutil.copy(os.path.join(D, n), j(n))
         sys.path.insert(0, self.w)
         spec = importlib.util.spec_from_file_location("srv", j("server.py")); self.m = importlib.util.module_from_spec(spec); spec.loader.exec_module(self.m)
         sys.path.remove(self.w)
@@ -146,6 +147,41 @@ def every(src):
         out["複本:AI 寫不到,內容是最新的"] = not any(r["got"].values()) and json.load(open(f)) == {"n": 7}
         out["沒設 CONSOLE_DIR → 說出來"] = (os.environ.pop("CONSOLE_DIR"), says())[1] == ["CONSOLE_DIR 沒設,畫面看不到執行紀錄"]
         os.environ["CONSOLE_DIR"] = C
+        # 問經理:真的開 server,AI 用自己的身分打
+        import threading, urllib.request
+        srv = m.ThreadingHTTPServer(("127.0.0.1", 0), m.Handler); threading.Thread(target=srv.serve_forever, daemon=True).start()
+        open(w + "/home/post.py", "w").write("import sys,urllib.request as u,urllib.error as e\ntry: r=u.urlopen(u.Request('http://127.0.0.1:%d/task/'+sys.argv[1],sys.argv[2].encode()));print(r.status,r.read().decode())\nexcept e.HTTPError as x: print(x.code,x.read().decode())" % srv.server_port)
+        def post(verb, **k):
+            c, b = subprocess.run(["python3", w + "/home/post.py", verb, json.dumps(k)], capture_output=True, text=True).stdout.split(" ", 1); return int(c), json.loads(b)
+        ai_post = lambda verb, want, **k: "python3 $HOME/post.py %s '%s' | grep -q '%s'" % (verb, json.dumps(k), want)
+        ok_ask = dict(role="manager", question="上限幾人", why="規格沒寫", evidence="查過 SRS 第 3 章、SDD 第 2 章", _piid="pi-m", _node="implement")
+        out["外面報到得了"] = post("manager-desk", op="report", here=True)[0] == 200
+        c = ai_post("consult", "secondsLeft", **ok_ask); r = W.ai([c]); q = post("manager-desk", op="waiting")[1].get("waiting") or [{}]
+        out["AI 問得到經理,經理看得到題目"] = r["got"][c] and [x.get("question") for x in q] == ["上限幾人"]
+        T = q[0].get("id", "none"); box = V + "/manager/q-%s.json" % T
+        fakes = [ai_post("manager-desk", '"ok": true', op="answer", ticket=T, kind="答覆", text="假的"), ai_post("manager-desk", '"ok": true', op="report", here=True),
+                 "cat " + box, "echo '{}' > " + box, "touch %s/manager/x" % V]
+        r = W.ai(fakes); out["AI 不能假冒經理回答,也碰不到問題箱"] = not any(r["got"].values()) and post("manager-desk", op="waiting")[1]["waiting"][0]["answer"] is None
+        remote = m._desk_deny(("10.9.9.9", 5)); out["別台機器也不能當經理"] = bool(remote)
+        out["判定時看得到還在等的"] = [x.get("status") for x in m.consultations_of("pi-m")] == ["還在等"]
+        post("manager-desk", op="answer", ticket=T, kind="答覆", text="500 人"); r = W.ai([ai_post("consult", "\"answer\": \"500 ", role="manager", ticket=T, _piid="pi-m")])
+        rows = [json.loads(x) for x in open(V + "/pi-m__consultations.jsonl")]
+        out["AI 拿得到真的答案,紀錄也有"] = all(r["got"].values()) and [(x["role"], x["askedBy"], x["answer"]) for x in rows] == [("manager", "implement", "500 人")]
+        out["判定的提示裡有這一題,很多題也不會少"] = "500 人" in m.prompt_pm_review({"_piid": "pi-m"}) and len(m._consults_for_judge([{"role": "pm", "question": "問" * 2000, "answer": "答" * 4000}] * 9 + rows)) == 10 \
+            and all(k in json.dumps(m._consults_for_judge([{"role": "pm", "answer": "答" * 4000}] * 9 + rows), ensure_ascii=False) for k in ("500 人",))
+        b = m.manager_brief({"_piid": "pi-m", "_node": "implement"}); out["有教節點怎麼問;沒有流程編號就不教"] = "pi-m" in b and "交件以前" in b and m.manager_brief({"_node": "SA"}) == "" and b in m.consult_brief({"_piid": "pi-m", "_node": "implement"})
+        # 做完再問它為什麼:用複本,原本的一個字都不能變
+        S = SID.replace("1", "9"); W.ai(sid=S, say="當時的對話", piid="pi-w", node="implement"); W.ai(sid=S, say="判定", piid="pi-j", node="implement"); W.ai(sid=S, say="判定", piid="pi-j", node="PmReview")
+        tree = lambda: {os.path.join(a, f): open(os.path.join(a, f)).read() for a, _, fs in os.walk(V + "/sessions") for f in fs}
+        before = tree(); json.dump({"do": ["for f in $CFG/projects/*/*.jsonl; do echo 改 >> $f; done"]}, open(w + "/home/orders.json", "w"))
+        a = post("manager-desk", op="why", piid="pi-w", node="implement", question="為什麼"); last = json.load(open(w + "/home/last.json"))
+        out["做完再問:答得出來,看得到當時的對話"] = a[1].get("answer") == "因為規格這樣寫" and "當時的對話" in last["seen"]
+        out["做完再問:原本的對話一字不變"] = tree() == before
+        v = last["argv"]; out["做完再問:只有讀檔的工具"] = v[v.index("--tools") + 1] == "Read,Grep,Glob" and "--fork-session" in v and "--dangerously-skip-permissions" not in v if "--tools" in v else False
+        no = [post("manager-desk", op="why", piid=p, node=n, question="為什麼這樣判")[1] for p, n in (("pi-j", "PmReview"), ("pi-j", "implement"), ("pi-m", "consult-pm"), ("pi-j", "Test"), ("../x", "implement"))]
+        out["評分的對話問不到"] = not any(x.get("ok") for x in no) and tree() == before
+        srv.shutdown()
+        m.WALL_ON = False; out["牆沒開:不教、不收"] = m.manager_brief({"_piid": "x"}) == "" and "不能問經理" in m.run_consult(ok_ask).get("error", "") and bool(m._desk_deny(("127.0.0.1", 1))); m.WALL_ON = True
         m.VAULT = ""; out["沒設放哪裡 → 說出來"] = "沒設" in m._vault_problem()
     except Exception as e:                                       # noqa: BLE001
         out["整套跑得完"] = False; out["_why"] = repr(e)[:300]
@@ -184,9 +220,18 @@ for what, a, b, k in [
     ("指紋跟檔案放一起", '    if not VAULT:\n        return os.path.join(path, ".frozen.sha256")', '    if True:\n        return os.path.join(path, ".frozen.sha256")', "封存後被改過 → 不接,而且說出來"),
     ("接續前不比對", "        if not same:  ", "        if False:  ", "封存後被改過 → 不接,而且說出來"),
     ("測試案例放回工作目錄", 'os.path.join(VAULT, "testcases") if VAULT else', "", "畫面文件、報告、測試案例都放正本"),
+    ("誰都可以當經理", 'and _wall_peer_uid(client) == 0 else', "or True else", "別台機器也不能當經理"),
+    ("兩道守門都拿掉", ('_WALL_AI_TASKS = ("consult",)', "and _wall_peer_uid(client) == 0 else"), ('_WALL_AI_TASKS = ("consult", "manager-desk")', "else"), "AI 不能假冒經理回答,也碰不到問題箱"),
+    ("判定時漏掉還在等的", '(_consult_rows(p) if p and os.path.isfile(p) else []) + waiting', "_consult_rows(p) if p and os.path.isfile(p) else []", "判定時看得到還在等的"),
+    ("判定的提示只切前面", "_consults_for_judge(consults), ensure_ascii=False)", "[], ensure_ascii=False)", "判定的提示裡有這一題,很多題也不會少"),
+    ("複本收回去當正本", "_ai_config(piid, sid, {}, keep=False)", "_ai_config(piid, sid, {})", "做完再問:原本的對話一字不變"),
+    ("再問時給寫檔的工具", '"--tools", "Read,Grep,Glob"', '"--tools", "default"', "做完再問:只有讀檔的工具"),
+    ("評分的也給問", "    if any(_JUDGE_RE.search(n.lower()) and sid", "    if False and any(_JUDGE_RE.search(n.lower()) and sid", "評分的對話問不到"),
     ("統計的複本不蓋回去", '            _console_copy(os.path.join(d, n))', "            pass", "統計的複本每次整份蓋回去"),
 ]:
-    if SRC.count(a) != 1: bad += 1; print("  ✗ 沒有改到(%d 處):%s" % (SRC.count(a), what)); continue
-    got = run(SRC.replace(a, b)); ok = got.get(k) is False
+    if isinstance(a, tuple): src = SRC.replace(a[0], b[0]).replace(a[1], b[1]) if all(SRC.count(x) == 1 for x in a) else None
+    else: src = SRC.replace(a, b) if SRC.count(a) == 1 else None
+    if src is None: bad += 1; print("  ✗ 沒有改到:%s" % what); continue
+    got = run(src); ok = got.get(k) is False
     bad += not ok; print("  %s %s → %s%s" % ("✓" if ok else "✗ 沒抓到", what, k, "" if ok else " %s" % got.get("_why")))
 print("全部通過" if not bad else "沒有過:%d" % bad); sys.exit(bool(bad))
