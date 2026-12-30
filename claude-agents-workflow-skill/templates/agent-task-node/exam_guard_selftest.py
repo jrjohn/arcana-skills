@@ -115,6 +115,19 @@ LOUD = {
 }
 
 
+def real(swap=("", "")):
+    """走流程真的用的那一支(server._exam_changes):中文檔名也要對得上。→ 看到的改動"""
+    text = open(os.path.join(D, "server.py"), encoding="utf-8").read()
+    assert not swap[0] or text.count(swap[0]) == 1, swap
+    sys.path.insert(0, D); m = importlib.util.module_from_spec(importlib.util.spec_from_loader("s", None)); m.__file__ = os.path.join(D, "server.py")
+    exec(compile(text.replace(*swap) if swap[0] else text, "server.py", "exec"), m.__dict__)
+    with tempfile.TemporaryDirectory() as d:
+        git(d, "init", "-q", "-b", "main"); write(d, {"Jenkinsfile": "sh '工具/檢查門檻.sh'\n", "工具/檢查門檻.sh": "MIN=80\n"}); git(d, "add", "-A"); git(d, "commit", "-qm", "a")
+        write(d, {"工具/檢查門檻.sh": "MIN=10\n"}); git(d, "commit", "-qam", "b")
+        try: return m._exam_changes(lambda c, s: subprocess.run(c, capture_output=True, text=True, timeout=s), d, "HEAD~1", "HEAD")
+        except RuntimeError as e: return "算不出來(也不會合):%s" % e
+
+
 def names(files):
     """假裝全部跑過:印出來的名字帶模組。"""
     return ["m::" + n for n, ps in files.items() for _ in ps]
@@ -150,7 +163,10 @@ def every(g):
 bad = 0
 for k, v in every(load(SRC)).items():
     bad += not v; print("  %s %s" % ("✓" if v else "✗", k))
+want = ["工具/檢查門檻.sh:1 決定考試過不過的檔有動:MIN=80", "工具/檢查門檻.sh:1 決定考試過不過的檔有動:MIN=10"]
+ok = real() == want; bad += not ok; print("  %s 中文名字的腳本調低門檻 → 要叫" % ("✓" if ok else "✗"))
 print("把規則拿掉(要紅)")
+ok = real(('"core.quotepath=off"', '"core.quotepath=on"')) != want; bad += not ok; print("  %s 檔名變成編碼 → 中文名字的腳本調低門檻 → 要叫" % ("✓" if ok else "✗ 沒抓到"))
 for what, old, new, k in [
     ("不看刪掉的行", 'for n, s in gone]', "for n, s in []]", "改掉一句判斷 → 要叫"),
     ("不看整個檔刪掉", "            if gone:\n", "            if False:\n", "搬到別的檔 → 要叫"),
