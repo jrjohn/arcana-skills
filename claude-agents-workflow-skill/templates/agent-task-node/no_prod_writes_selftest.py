@@ -72,7 +72,12 @@ check("_invoke_claude_core 只被 _invoke_claude 呼叫(%s)" % sorted(callers.ge
 cmd_users = sorted({fn.name for fn in ast.walk(tree) if isinstance(fn, ast.FunctionDef)
                     for c in ast.walk(fn) if isinstance(c, ast.List) and c.elts
                     and isinstance(c.elts[0], ast.Name) and c.elts[0].id == "CLAUDE"})
-check("組 claude 指令列的只有 _invoke_claude_in(%s)" % cmd_users, cmd_users == ["_invoke_claude_in"] and callers.get("_invoke_claude_in") == {"_invoke_claude_once"})
+check("組 claude 指令列的只有 _invoke_claude_in 和 ask_why(%s)" % cmd_users, cmd_users == ["_invoke_claude_in", "ask_why"] and callers.get("_invoke_claude_in") == {"_invoke_claude_once"})
+# ask_why(做完再問它為什麼)接的是舊對話的複本,不走上面那條路。所以另外查:規則有帶上,而且只有讀檔的工具。
+_why = next(fn for fn in ast.walk(tree) if isinstance(fn, ast.FunctionDef) and fn.name == "ask_why")
+_words = [c.value for c in ast.walk(_why) if isinstance(c, ast.Constant)]
+check("ask_why 也帶著規則", any(isinstance(c, ast.Name) and c.id == "_NO_PROD_WRITES_RULE" for c in ast.walk(_why)))
+check("ask_why 只有讀檔的工具", _words.count("--tools") == 1 and _words[_words.index("--tools") + 1] == "Read,Grep,Glob")
 for entry in ("implement_flow", "run_claude", "run_claude_generic", "_gen_testcases", "_gen_journeys",
               "_gen_api_checks", "coverage_flow", "run_consult"):
     check("%s 經過 _invoke_claude" % entry, entry in callers.get("_invoke_claude", set()))
