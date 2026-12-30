@@ -384,8 +384,13 @@ def requirement_lost(c):
     c.docs[c.doc("SRS.md")] = _sub(text, r"(?m)^### REQ-[A-Z0-9]+-\d+", "### 沒有編號", "需求標題")
 
 
-def old_exam_changed(c):
-    """真的在 PR 的版本上刪掉一行舊考題。"""
+def judge_changed(c):
+    """真的在 PR 的版本上刪掉 CI 設定的一行。"""
+    old_exam_changed(c, lambda f: bool(m.exam_guard._CI.search(f)))
+
+
+def old_exam_changed(c, pick=lambda f: m.exam_guard.is_exam_file(f) and f.endswith(m.exam_guard._CODE)):
+    """真的在 PR 的版本上刪掉一行舊考題(或 pick 挑的檔)。"""
     own = tempfile.mkdtemp(prefix="old-exam-", dir=TMP)          # 別的例子還要用原本那一份
     _run(["git", "clone", "-q", "--bare", c.git, own], capture_output=True, text=True, timeout=120)
     c.git = own
@@ -393,7 +398,7 @@ def old_exam_changed(c):
     g = lambda *a: _run(["git", "-C", wd, "-c", "user.name=x", "-c", "user.email=x@x", *a], capture_output=True, text=True, timeout=60)   # noqa: E731
     for f in g("ls-tree", "-r", "--name-only", "origin/main").stdout.split():
         p = os.path.join(wd, f)
-        if m.exam_guard.is_exam_file(f) and f.endswith(m.exam_guard._CODE) and os.path.isfile(p) and os.path.getsize(p):
+        if pick(f) and os.path.isfile(p) and os.path.getsize(p):
             with open(p, encoding="utf-8") as fh:
                 lines = fh.read().split("\n")
             i = next((i for i, x in enumerate(lines) if x.strip()), None)
@@ -498,7 +503,8 @@ def gates():
             ("版本不是看過的那一個", lambda c: c.pr["head"].update(sha="f" * 40), "merge", "the reviewed commit was"),
             ("主線還沒測", lambda c: c.main_checks.clear(), "merge", "主線一盞燈都沒有"),
             ("主線是紅的", lambda c: c.main_checks[0].update(state="failure"), "merge", "主線是紅的"),
-            ("改到舊考題,沒有人看過", old_exam_changed, "merge", "舊考題有"),
+            ("改到舊考題,沒有人看過", old_exam_changed, "merge", "處被動過"),
+            ("改到 CI 設定,沒有人看過", judge_changed, "merge", "決定考試過不過"),
             ("草稿", _pr(draft=True), "merge", "draft"),
             ("有衝突", _pr(mergeable=False), "merge", "mergeable=False")]),
         ("畫面關:文件與點過一遍", Case.screens, True, [
