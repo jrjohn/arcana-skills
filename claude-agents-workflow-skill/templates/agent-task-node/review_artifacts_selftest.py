@@ -85,9 +85,13 @@ class Hub:
             return {}
         if path.endswith("/pulls/7"):
             return {"html_url": URL, "state": "open", "draft": False, "merged": False, "mergeable": True, "mergeable_state": "clean",
-                    "head": {"sha": self.head, "ref": "feat/x", "repo": {"full_name": REPO}}}
+                    "head": {"sha": self.head, "ref": "feat/x", "repo": {"full_name": REPO}}, "base": {"ref": "main", "repo": {"default_branch": "main"}}}
         if path.endswith("/pulls/7/merge"):
             return self.merge or {"merged": True}
+        if path.endswith("/git/ref/heads/main"):
+            return {"object": {"sha": "e" * 40}}
+        if "/commits/" + "e" * 40 in path:
+            return {"statuses": [{"context": "continuous-integration/jenkins/branch", "state": "success"}], "total_count": 1}
         if "/status?" in path:
             s = [{"context": c, "state": "success"} for c in ("ci/rust", "ci/angular")]
             return {"statuses": s, "total_count": 2}

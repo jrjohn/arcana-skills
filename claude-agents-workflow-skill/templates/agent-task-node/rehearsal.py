@@ -97,9 +97,15 @@ class Case:
             u["exit"] = self.meta["units"][int(d)]["exit"]
             self.units.append(u)
         self.checks = [{"context": c, "state": "success"} for c in self.meta["checks"]]
+        # 兩件當時沒有記、規則是後來才加的事:哪些考題那時候的測試腳本本來就不跑;改到舊考題的地方有沒有人看過。
+        self.not_here = list(self.meta.get("notRunHere") or [])
+        if self.meta.get("examsReviewed"):
+            self.checks.append({"context": m._REVIEW_LAMP, "state": "success"})
+        # 主線的燈不在錄音裡(主線每次都不同):好例子一律當成全綠,壞例子把它弄壞。
+        self.main_checks = [{"context": c, "state": "success"} for c in m.main_lamp.wanted(self.repo)]
         self.docs, self.arch = {}, self.meta["arch"]              # docs:PR 分支上被改過的檔(相對路徑 → 內容)
         self.pr = {"number": 1, "state": "open", "draft": False, "merged": False, "mergeable": True, "mergeable_state": "clean",
-                   "html_url": self.url, "head": {"sha": self.head, "ref": "work", "repo": {"full_name": self.repo}}, "base": {"ref": "main"}}
+                   "html_url": self.url, "head": {"sha": self.head, "ref": "work", "repo": {"full_name": self.repo}}, "base": {"ref": "main", "repo": {"default_branch": "main"}}}
         self.sent = []                                            # 本來會寫到 GitHub 的東西
 
     url = property(lambda s: "https://github.com/%s/pull/1" % s.repo)
@@ -133,10 +139,13 @@ class Case:
             return self.pr
         if q.startswith("actions/runs?"):
             return {"total_count": 0, "workflow_runs": []}
+        if q == "git/ref/heads/main":
+            return {"object": {"sha": self.base}}
         c = re.fullmatch(r"commits/(work|main|%s|%s)(/status|/check-runs)?(\?.*)?" % (self.head, self.base), q)
         if c:
             if c.group(2) == "/status":
-                return {"statuses": self.checks, "total_count": len(self.checks)}
+                lamps = self.main_checks if c.group(1) in ("main", self.base) else self.checks
+                return {"statuses": lamps, "total_count": len(lamps)}
             return {"check_runs": [], "total_count": 0} if c.group(2) else {"sha": self.base if c.group(1) == "main" else self.head}
         raise Unrecorded("gh api " + path)
 
@@ -215,7 +224,15 @@ class Case:
     def on(self):
         """節點的程式在這裡面看到的外面世界,全是這個例子的錄音。"""
         base_wd = self.checkout("main")
-        old = m._ensure_checkout, m._arch_qube, m._registry_project
+        old = m._ensure_checkout, m._arch_qube, m._registry_project, m._service_decl
+        real = m._service_decl
+
+        def decl(profile):                                        # 專案自己寫了名單就用它的,沒寫才用錄音裡補的
+            d = real(profile)
+            for u in (d or {}).get("units") or []:
+                u["notRunHere"] = [] if self.not_here is None else u["notRunHere"] or list(self.not_here)
+            return d
+        m._service_decl = decl
         m._ensure_checkout, m._arch_qube = lambda p: base_wd, lambda p, wd=None: copy.deepcopy(self.arch)
         m._registry_project = lambda repo, branch: {"asked": True, "project": self.meta.get("project")}
         subprocess.run = self.run
@@ -223,7 +240,7 @@ class Case:
             yield
         finally:
             subprocess.run = _run
-            m._ensure_checkout, m._arch_qube, m._registry_project = old
+            m._ensure_checkout, m._arch_qube, m._registry_project, m._service_decl = old
 
     # ── 三種重播。回傳 [(哪一條檢查, 說明)];[] = 過 ──
     def test_gate(self):
@@ -367,6 +384,34 @@ def requirement_lost(c):
     c.docs[c.doc("SRS.md")] = _sub(text, r"(?m)^### REQ-[A-Z0-9]+-\d+", "### 沒有編號", "需求標題")
 
 
+def old_exam_changed(c):
+    """真的在 PR 的版本上刪掉一行舊考題。"""
+    own = tempfile.mkdtemp(prefix="old-exam-", dir=TMP)          # 別的例子還要用原本那一份
+    _run(["git", "clone", "-q", "--bare", c.git, own], capture_output=True, text=True, timeout=120)
+    c.git = own
+    wd = c.checkout("work")
+    g = lambda *a: _run(["git", "-C", wd, "-c", "user.name=x", "-c", "user.email=x@x", *a], capture_output=True, text=True, timeout=60)   # noqa: E731
+    for f in g("ls-tree", "-r", "--name-only", "origin/main").stdout.split():
+        p = os.path.join(wd, f)
+        if m.exam_guard.is_exam_file(f) and f.endswith(m.exam_guard._CODE) and os.path.isfile(p) and os.path.getsize(p):
+            with open(p, encoding="utf-8") as fh:
+                lines = fh.read().split("\n")
+            i = next((i for i, x in enumerate(lines) if x.strip()), None)
+            if i is None:
+                continue
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(lines[:i] + lines[i + 1:]))
+            g("commit", "-qam", "x")
+            r = g("push", "-q", c.git, "HEAD:refs/heads/work")
+            c.head = g("rev-parse", "HEAD").stdout.strip()
+            c.pr["head"].update(sha=c.head)
+            c.checks = [x for x in c.checks if x["context"] != m._REVIEW_LAMP]
+            if r.returncode:
+                raise Unrecorded("壞例子做不出來:" + r.stderr[-120:])
+            return
+    raise Unrecorded("壞例子做不出來:主線沒有考題檔")
+
+
 def missing_button(c):
     for u in c.units:
         if "ui-walk.json" in u:
@@ -436,6 +481,7 @@ def gates():
         ("新程式有沒有測到", t, False, [
             ("一個新檔不在報告裡", file_not_measured, "featureTests", "不在覆蓋率報告裡"),
             ("新程式一行都沒跑到", new_code_untested, "featureTests", "被測到"),
+            ("舊考題寫著卻沒跑到", lambda c: setattr(c, "not_here", None), "exams", "沒有跑到"),
             ("有編號的測試沒跑", case_not_run, "featureTests", "沒有「真的跑過而且通過」")]),
         ("規格、設計、考題對得起來", t, False, [("PR 裡少一條需求", requirement_lost, "docTrace", "不是同一份")]),
         ("架構檢查的結果讀得到", t, False, [
@@ -450,6 +496,9 @@ def gates():
             ("燈還在等", _light(state="pending"), "merge", "1 pending"),
             ("一盞燈都沒有", lambda c: c.checks.clear(), "merge", "0 total"),
             ("版本不是看過的那一個", lambda c: c.pr["head"].update(sha="f" * 40), "merge", "the reviewed commit was"),
+            ("主線還沒測", lambda c: c.main_checks.clear(), "merge", "主線一盞燈都沒有"),
+            ("主線是紅的", lambda c: c.main_checks[0].update(state="failure"), "merge", "主線是紅的"),
+            ("改到舊考題,沒有人看過", old_exam_changed, "merge", "舊考題有"),
             ("草稿", _pr(draft=True), "merge", "draft"),
             ("有衝突", _pr(mergeable=False), "merge", "mergeable=False")]),
         ("畫面關:文件與點過一遍", Case.screens, True, [

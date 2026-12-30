@@ -51,7 +51,7 @@ def wired(src):
 
 print("B 組 —— 真的接上了")
 check("_invoke_claude_once 產生的 _usage 帶 cost_usd",
-      wired(inspect.getsource(m._invoke_claude_once)))
+      wired(inspect.getsource(m._invoke_claude_in)))
 
 print("C 組 —— 修之前的原始碼必須讓 B 組變紅")
 try:

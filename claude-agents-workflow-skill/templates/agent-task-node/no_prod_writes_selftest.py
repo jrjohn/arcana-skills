@@ -72,7 +72,7 @@ check("_invoke_claude_core 只被 _invoke_claude 呼叫(%s)" % sorted(callers.ge
 cmd_users = sorted({fn.name for fn in ast.walk(tree) if isinstance(fn, ast.FunctionDef)
                     for c in ast.walk(fn) if isinstance(c, ast.List) and c.elts
                     and isinstance(c.elts[0], ast.Name) and c.elts[0].id == "CLAUDE"})
-check("組 claude 指令列的只有 _invoke_claude_once(%s)" % cmd_users, cmd_users == ["_invoke_claude_once"])
+check("組 claude 指令列的只有 _invoke_claude_in(%s)" % cmd_users, cmd_users == ["_invoke_claude_in"] and callers.get("_invoke_claude_in") == {"_invoke_claude_once"})
 for entry in ("implement_flow", "run_claude", "run_claude_generic", "_gen_testcases", "_gen_journeys",
               "_gen_api_checks", "coverage_flow", "run_consult"):
     check("%s 經過 _invoke_claude" % entry, entry in callers.get("_invoke_claude", set()))
