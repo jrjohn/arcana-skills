@@ -12,7 +12,7 @@
 需要 docker 與兩個本機映像(alpine:3、postgres:18-alpine);沒有就明說沒跑,不算通過。
 注意:arcana-skills 沒有 CI,這支不會自動跑。
 """
-import importlib.util, inspect, os, subprocess, sys
+import importlib.util, inspect, os, subprocess, sys, time
 
 D = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, D)
@@ -33,8 +33,14 @@ def sh(*a):
 IMG = "aaf-runner-guard-selftest:local"          # 絕不碰真的 aaf-test-runner:local
 SRC_A, SRC_B = "alpine:3", "postgres:18-alpine"   # 兩個內容不同的映像
 have = all(sh("docker", "image", "inspect", x).returncode == 0 for x in (SRC_A, SRC_B))
-guard_tags = lambda: [l for l in sh("docker", "images", "--format", "{{.Repository}}:{{.Tag}}",
-                                    "aaf-runner-guard").stdout.split() if l]
+T0 = int(time.time() * 1000)
+def guard_tags():
+    """這次自檢自己做的備份標籤(程序編號對、時間在開始以後)。別人留下的不算,也不去動它。"""
+    r = sh("docker", "images", "--format", "{{.Tag}}", "aaf-runner-guard")
+    if r.returncode != 0:
+        return ["問不到 docker"]
+    mine = [x.split("-") for x in r.stdout.split()]
+    return ["-".join(x) for x in mine if len(x) == 3 and x[0] == str(os.getpid()) and x[2].isdigit() and int(x[2]) >= T0]
 
 if not have:
     print("  ⚠ notRun —— 沒有 docker 或缺 %s / %s;A–C 組不算通過" % (SRC_A, SRC_B))
@@ -77,6 +83,16 @@ else:
     out = m._invoke_claude("做事", {}, {}, 60)
     check("映像不變、沒有紀錄", m._runner_image_id(IMG) == id_a and "_runnerTamper" not in out)
     check("備份標籤清掉", guard_tags() == [])
+
+    print("備份標籤怎麼算 —— 別人的不算,自己的沒清掉要抓到")
+    others = ["aaf-runner-guard:0-%d-%d" % (os.getpid(), T0 + 1), "aaf-runner-guard:%d-1-1" % os.getpid()]
+    for x in others: sh("docker", "tag", SRC_A, x)
+    there = [sh("docker", "image", "inspect", x).returncode == 0 for x in others]
+    check("環境裡有別人的、以前的舊標籤 → 照樣過", all(there) and guard_tags() == [])
+    left = m._guarded_runner(IMG)[1]                 # 做了備份卻沒有收尾
+    check("自己這次的沒清掉 → 抓得到", bool(left) and guard_tags() == [left.split(":")[1]])
+    for x in others + [left]: x and sh("docker", "image", "rm", x)
+
     check("提示裡帶著「測試映像是打分數的尺」的規則", "打分數的尺" in seen.get("prompt", ""))
     m._invoke_claude_core = real_core
     sh("docker", "image", "rm", IMG)
