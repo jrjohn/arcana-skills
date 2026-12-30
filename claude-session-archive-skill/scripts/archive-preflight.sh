@@ -97,16 +97,10 @@ OPEN_TTL_SEC=1800
 # Memory-dir regex: ~/.claude/projects/<project-slug>/memory/<file>.md
 mem_dir_re='\.claude/projects/[^/]+/memory/[^/]+\.md'
 
+# Match with <<<, never `printf | grep -q`. Selftest: archive-preflight.selftest.sh
 deny_with_reason() {
-    cat <<EOF
-{
-  "hookSpecificOutput": {
-    "hookEventName": "PreToolUse",
-    "permissionDecision": "deny",
-    "permissionDecisionReason": "$1"
-  }
-}
-EOF
+    # jq does the quoting: a reason with a double quote in it used to produce broken JSON.
+    jq -n --arg r "$1" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $r}}'
     exit 0
 }
 
@@ -143,7 +137,7 @@ sentinel_valid() { fresh_within "$sentinel" "$SENTINEL_TTL_SEC"; }
 # Two independent, direct signals that a different database is the target, either sufficient:
 #   * CRS_DB= set explicitly — personal-archive calls never set it, they take the default
 #   * the crs-sqlite binary — a different build, identifiable by name
-if [ -n "$command" ] && printf '%s' "$command" | grep -qE '(CRS_DB=|crs-sqlite)'; then
+if [ -n "$command" ] && grep -qE '(CRS_DB=|crs-sqlite)' <<<"$command"; then
     exit 0
 fi
 
@@ -156,12 +150,12 @@ fi
 #    until osearch has run at least once this session. This makes "osearch first"
 #    self-enforcing instead of merely advisory — previously all three refreshed the
 #    sentinel, which let the default be silently bypassed.
-if [ -n "$command" ] && printf '%s' "$command" | grep -qE '(^|[^A-Za-z0-9_])osearch([^A-Za-z0-9_]|$)'; then
+if [ -n "$command" ] && grep -qE '(^|[^A-Za-z0-9_])osearch([^A-Za-z0-9_]|$)' <<<"$command"; then
     : > "$osearch_marker"
     : > "$sentinel"
     exit 0
 fi
-if [ -n "$command" ] && printf '%s' "$command" | grep -qE '(^|[^A-Za-z0-9_])(vsearch|csearch)([^A-Za-z0-9_]|$)'; then
+if [ -n "$command" ] && grep -qE '(^|[^A-Za-z0-9_])(vsearch|csearch)([^A-Za-z0-9_]|$)' <<<"$command"; then
     # Counts as preflight only while an osearch opening is still fresh (v1.29).
     fresh_within "$osearch_marker" "$OPEN_TTL_SEC" && : > "$sentinel"
     exit 0
@@ -171,9 +165,9 @@ fi
 #    - SEARCH patterns (LIKE / MATCH / msg_fts / GLOB) -> HARD DENY regardless of sentinel
 #    - METADATA queries (COUNT / PRAGMA / .schema / sqlite_master / msg_vec maintenance)
 #      -> allowed only if sentinel valid (preflight discipline still required)
-if [ -n "$command" ] && printf '%s' "$command" | grep -qE 'sqlite3([[:space:]]|$).*(sessions\.db|claude-archive)'; then
+if [ -n "$command" ] && grep -qE 'sqlite3([[:space:]]|$).*(sessions\.db|claude-archive)' <<<"$command"; then
     # Search-style query -> hard deny (sentinel doesn't help here)
-    if printf '%s' "$command" | grep -qiE '(LIKE[[:space:]]|MATCH[[:space:]]|msg_fts|GLOB[[:space:]])'; then
+    if grep -qiE '(LIKE[[:space:]]|MATCH[[:space:]]|msg_fts|GLOB[[:space:]])' <<<"$command"; then
         deny_with_reason "Raw sqlite3 SEARCH against sessions.db is forbidden — use csearch (FTS5) or vsearch (semantic) instead. Reasons: (a) csearch already returns ts + project + role + 258 chars per hit, covers credential / history / context lookups, (b) sqlite3 LIKE is slower than FTS5 MATCH, (c) forcing csearch keeps archive-access discipline post-compact. csearch syntax: phrase '\"...\"', boolean AND/OR/NOT, --limit N (default 20). For deeper drill-down, extend csearch tooling, not raw SQL."
     fi
     # Metadata / schema queries -> allow only if sentinel valid
@@ -184,7 +178,7 @@ if [ -n "$command" ] && printf '%s' "$command" | grep -qE 'sqlite3([[:space:]]|$
 fi
 
 # 3. Bash grep / cat / head / tail / less / more / sed / awk on memory file
-if [ -n "$command" ] && printf '%s' "$command" | grep -qE "(^|[^A-Za-z0-9_])(grep|cat|head|tail|less|more|sed|awk)([^A-Za-z0-9_]|$).*${mem_dir_re}"; then
+if [ -n "$command" ] && grep -qE "(^|[^A-Za-z0-9_])(grep|cat|head|tail|less|more|sed|awk)([^A-Za-z0-9_]|$).*${mem_dir_re}" <<<"$command"; then
     if sentinel_valid; then
         exit 0
     fi
@@ -207,9 +201,9 @@ fi
 #    (e.g. "ssh ... grep ... /var/log/...", "ssh nas tail -f log")
 #    The intent is "look up something in remote logs" — archive may already have it.
 if [ -n "$command" ] && \
-   printf '%s' "$command" | grep -qE 'ssh[[:space:]]' && \
-   printf '%s' "$command" | grep -qE '(grep|cat|tail|head|less|sed|awk|find)[[:space:]]' && \
-   printf '%s' "$command" | grep -qE '/var/log/|\.log[[:space:]"'\''|]|\.log\.gz'; then
+   grep -qE 'ssh[[:space:]]' <<<"$command" && \
+   grep -qE '(grep|cat|tail|head|less|sed|awk|find)[[:space:]]' <<<"$command" && \
+   grep -qE '/var/log/|\.log[[:space:]"'\''|]|\.log\.gz' <<<"$command"; then
     if sentinel_valid; then
         exit 0
     fi
@@ -218,7 +212,7 @@ fi
 
 # 6. Bash local grep/cat/tail on /var/log/* or *.log
 if [ -n "$command" ] && \
-   printf '%s' "$command" | grep -qE '(^|[^A-Za-z0-9_])(grep|cat|tail|head|less|sed|awk)([^A-Za-z0-9_]|$)[^|]*(/var/log/|\.log[[:space:]"'\''|]|\.log\.gz)'; then
+   grep -qE '(^|[^A-Za-z0-9_])(grep|cat|tail|head|less|sed|awk)([^A-Za-z0-9_]|$)[^|]*(/var/log/|\.log[[:space:]"'\''|]|\.log\.gz)' <<<"$command"; then
     if sentinel_valid; then
         exit 0
     fi
@@ -227,8 +221,8 @@ fi
 
 # 7. git log --grep / -S (investigative git history search)
 if [ -n "$command" ] && \
-   printf '%s' "$command" | grep -qE 'git[[:space:]]+log[[:space:]]' && \
-   printf '%s' "$command" | grep -qE '(--grep[=[:space:]]|--all-match|-S[[:space:]"'\''])'; then
+   grep -qE 'git[[:space:]]+log[[:space:]]' <<<"$command" && \
+   grep -qE '(--grep[=[:space:]]|--all-match|-S[[:space:]"'\''])' <<<"$command"; then
     if sentinel_valid; then
         exit 0
     fi

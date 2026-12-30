@@ -113,3 +113,10 @@ jobs:
       # SA / SD / Test 交件前驗證並比對文件(2026-12-24):編號追不起來就退回重寫,PR 裡的文件和交的不同就擋。
       - name: doc_trace_selftest.py
         run: python3 doc_trace_selftest.py
+
+  archive-preflight:
+    name: archive-preflight 的自檢
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash claude-session-archive-skill/scripts/archive-preflight.selftest.sh
