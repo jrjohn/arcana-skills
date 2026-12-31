@@ -244,8 +244,14 @@ enum Cmd {
         #[arg(long, default_value = "180")]
         days: i64,
     },
-    /// Distill msg rows lacking a msg_distilled entry: generative proposition
-    /// extraction (Mac GPU / qwen2.5:7b) → embed → INSERT. Mirrors embed-missing. (pg-backend)
+    /// Count recent episode cards and flag any that still seem to show a password.
+    /// Prints counts and card ids only, never the text; exit code 3 if any is flagged. (pg-backend)
+    #[cfg(feature = "pg-backend")]
+    EpisodeCheck {
+        /// Cards made within this many hours
+        #[arg(long, default_value_t = 24)]
+        hours: i64,
+    },
     /// Extract EVENTS (symptom → cause → fix → outcome → lesson) from quiet sessions
     /// with Claude (`claude -p`), verify each quote against the transcript, mask
     /// secrets, embed, store in msg_episode. Resumable per session. (pg-backend)
@@ -6754,6 +6760,51 @@ fn redact_secrets(text: &str, known: &[String]) -> (String, bool) {
     (out, hit)
 }
 
+/// Does a stored card still look like it shows a password? A second opinion on
+/// `redact_secrets` with a different rule (a password word followed closely by a string
+/// that mixes letters with digits), so it can catch what the masking missed.
+#[cfg(feature = "pg-backend")]
+fn looks_like_leak(text: &str, known: &[String]) -> bool {
+    if !words_with_secret(text, known).is_empty() { return true; }
+    static DOC: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(
+        r"(?i)(?:密碼|口令|password|passwd|\bpwd\b)[^\n\x21-\x7e]{0,12}[ :=：`'\x22]{0,4}([\x21-\x7e]{8,40})").expect("static regex"));
+    re.captures_iter(text).any(|c| {
+        let w = c[1].trim_matches(|ch: char| "`'\"()[]{}<>,.;:".contains(ch));
+        w.len() >= 8
+            && w.chars().any(|ch| ch.is_ascii_digit())
+            && w.chars().any(|ch| ch.is_ascii_alphabetic())
+            // Paths, addresses, code and the masks themselves are not passwords.
+            && !w.contains("***") && !w.contains(['/', '\\', '(', '=', '<', '$', '{'])
+            && !w.contains("..") && !w.contains("::")
+            // Document numbers (AUTH-003) and file names (R0123A45678.json) neither.
+            && !DOC.get_or_init(|| regex::Regex::new(r"^(?:[A-Z]{2,6}-\d{2,6}|.*\.[a-z]{2,5})$").expect("static regex")).is_match(w)
+    })
+}
+
+/// `crs episode-check`: counts only, never the text. Exit code 3 when a card looks like it
+/// still shows a password, so a scheduler can stop itself.
+#[cfg(feature = "pg-backend")]
+fn cmd_episode_check(hours: i64) -> Result<()> {
+    let known = episode_known_secrets();
+    let mut pg = pg_connect()?;
+    let rows = pg.query(
+        "SELECT id, coalesce(verified,''), summary_embedding IS NOT NULL,
+                concat_ws(E'\\n', title, symptom, root_cause, fix, outcome, lesson, evidence, topic,
+                          array_to_string(identifiers, E'\\n'), dead_ends::text)
+         FROM msg_episode WHERE created > now() - make_interval(hours => $1::int) ORDER BY id", &[&(hours as i32)])?;
+    let exact = rows.iter().filter(|r| r.get::<_, String>(1) == "exact").count();
+    let embedded = rows.iter().filter(|r| r.get::<_, bool>(2)).count();
+    let leaks: Vec<i64> = rows.iter().filter(|r| looks_like_leak(&r.get::<_, String>(3), &known)).map(|r| r.get(0)).collect();
+    println!("cards={} exact={exact} embedded={embedded} suspicious={}", rows.len(), leaks.len());
+    if !leaks.is_empty() {
+        println!("suspicious card ids: {}", leaks.iter().map(i64::to_string).collect::<Vec<_>>().join(","));
+        std::process::exit(3);
+    }
+    Ok(())
+}
+
 /// Pull JSON objects out of the model's reply, tolerating fences or stray prose.
 #[cfg(feature = "pg-backend")]
 fn parse_episode_lines(reply: &str) -> Vec<EpisodeOut> {
@@ -7079,6 +7130,19 @@ mod episode_tests {
     }
 
     #[test]
+    fn leak_check_flags_passwords_and_not_paths_or_masks() {
+        for bad in ["密碼是 zz-Hidden99", "password: other-one1", "新密碼 `Abcd12345`", "密碼改成Qwer98765"] {
+            assert!(looks_like_leak(bad, &[]), "{bad}");
+        }
+        for ok in ["密碼: ***", "密碼放在 ~/.config/crs/env.sh2", "密碼在 crs at 12ab34cd 99", "密碼過期要重設",
+                   "password policy", "共 12345678 筆",
+                   "無密碼 AUTH-003", "密碼 R0123A45678.json"] {
+            assert!(!looks_like_leak(ok, &[]), "{ok}");
+        }
+        assert!(looks_like_leak("登入用 plainword 就好", &["plainword".to_string()]));
+    }
+
+    #[test]
     fn secrets_are_masked() {
         let known = vec!["Hunter2Secret".to_string()];
         let (t, h) = redact_secrets("ssh 用 Hunter2Secret 登入", &known);
@@ -7254,6 +7318,8 @@ fn main() -> Result<()> {
         Cmd::SkillList => cmd_skill_list(),
         Cmd::SkillSuggest { min_count, min_days, radius, covered, days } =>
             cmd_skill_suggest(min_count, min_days, radius, covered, days),
+        #[cfg(feature = "pg-backend")]
+        Cmd::EpisodeCheck { hours } => cmd_episode_check(hours),
         #[cfg(feature = "pg-backend")]
         Cmd::EpisodeMissing { max_sessions, days, idle_hours, session, project_prefix, dry_run } =>
             cmd_episode_missing(max_sessions, days, idle_hours, session, project_prefix, dry_run),
