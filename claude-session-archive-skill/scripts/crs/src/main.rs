@@ -244,8 +244,32 @@ enum Cmd {
         #[arg(long, default_value = "180")]
         days: i64,
     },
-    /// Distill msg rows lacking a msg_distilled entry: generative proposition
-    /// extraction (Mac GPU / qwen2.5:7b) → embed → INSERT. Mirrors embed-missing. (pg-backend)
+    /// Print the episode cards closest in meaning to a sentence, or nothing when none is close.
+    /// Cheap enough for every prompt: one embedding, one small index, no full search. (pg-backend)
+    #[cfg(feature = "pg-backend")]
+    CardNear {
+        text: String,
+        /// Only cards at most this far (cosine distance). Read by hand on 260 real prompts
+        /// (2026-12-31): under 0.33 nearly every card fits, from 0.33 to 0.36 about half do not.
+        #[arg(long, default_value_t = 0.33)]
+        max: f64,
+        #[arg(long, default_value_t = 2)]
+        limit: usize,
+        /// Cards already listed in this file are skipped; the ones printed are added to it
+        #[arg(long)]
+        seen: Option<std::path::PathBuf>,
+        /// Give up after this many seconds with exit code 124 (0 = never)
+        #[arg(long, default_value_t = 0)]
+        timeout: u64,
+    },
+    /// Count recent episode cards and flag any that still seem to show a password.
+    /// Prints counts and card ids only, never the text; exit code 3 if any is flagged. (pg-backend)
+    #[cfg(feature = "pg-backend")]
+    EpisodeCheck {
+        /// Cards made within this many hours
+        #[arg(long, default_value_t = 24)]
+        hours: i64,
+    },
     /// Extract EVENTS (symptom → cause → fix → outcome → lesson) from quiet sessions
     /// with Claude (`claude -p`), verify each quote against the transcript, mask
     /// secrets, embed, store in msg_episode. Resumable per session. (pg-backend)
@@ -4508,6 +4532,8 @@ fn handle_client(
         // without it the orient leg had no daemon path and opened a direct TLS
         // connection every time (connect 613ms direct against 2ms via the socket).
         "orient" => pg_distill_orient(&mut *conn, &emb()?, project, limit, since.is_some() || until.is_some())?,
+        // `crs card-near`: episode cards by meaning only (an empty query silences the word half).
+        "cards" => pg_episode_leg(&mut *conn, &emb()?, "", project, limit)?,
         _ => pg_fts(&mut *conn, query, project, limit, include_img, since, until)?,
     };
     let query_ms = t0.elapsed().as_millis();
@@ -6754,6 +6780,84 @@ fn redact_secrets(text: &str, known: &[String]) -> (String, bool) {
     (out, hit)
 }
 
+/// Does a stored card still look like it shows a password? A second opinion on
+/// `redact_secrets` with a different rule (a password word followed closely by a string
+/// that mixes letters with digits), so it can catch what the masking missed.
+#[cfg(feature = "pg-backend")]
+fn looks_like_leak(text: &str, known: &[String]) -> bool {
+    if !words_with_secret(text, known).is_empty() { return true; }
+    static DOC: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(
+        r"(?i)(?:密碼|口令|password|passwd|\bpwd\b)[^\n\x21-\x7e]{0,12}[ :=：`'\x22]{0,4}([\x21-\x7e]{8,40})").expect("static regex"));
+    re.captures_iter(text).any(|c| {
+        let w = c[1].trim_matches(|ch: char| "`'\"()[]{}<>,.;:".contains(ch));
+        w.len() >= 8
+            && w.chars().any(|ch| ch.is_ascii_digit())
+            && w.chars().any(|ch| ch.is_ascii_alphabetic())
+            // Paths, addresses, code and the masks themselves are not passwords.
+            && !w.contains("***") && !w.contains(['/', '\\', '(', '=', '<', '$', '{'])
+            && !w.contains("..") && !w.contains("::")
+            // Document numbers (AUTH-003) and file names (R0123A45678.json) neither.
+            && !DOC.get_or_init(|| regex::Regex::new(r"^(?:[A-Z]{2,6}-\d{2,6}|.*\.[a-z]{2,5})$").expect("static regex")).is_match(w)
+    })
+}
+
+/// Which cards to show: close enough, not shown before, nearest first. The key is the title
+/// line, because two events of one conversation can start at the same message.
+#[cfg(feature = "pg-backend")]
+fn fresh_close_cards(rows: Vec<PgRow>, max: f64, limit: usize, seen: &std::collections::HashSet<String>) -> Vec<(String, PgRow)> {
+    rows.into_iter()
+        // An older daemon answers an unknown mode with ordinary messages.
+        .filter(|r| r.content.starts_with("🧭 [事件]") && r.score.is_some_and(|d| d <= max))
+        .map(|r| (format!("{}|{}", r.session_id, r.content.split(" — ").next().unwrap_or("")), r))
+        .filter(|(k, _)| !seen.contains(k))
+        .take(limit)
+        .collect()
+}
+
+#[cfg(feature = "pg-backend")]
+fn cmd_card_near(text: &str, max: f64, limit: usize, seen_file: Option<&Path>) -> Result<()> {
+    let seen: std::collections::HashSet<String> = seen_file.and_then(|p| fs::read_to_string(p).ok())
+        .map(|s| s.lines().map(String::from).collect()).unwrap_or_default();
+    let emb = embed_pg_query(&http_client()?, text)?;
+    let pool = limit * 4;
+    let rows = match try_daemon("cards", text, Some(&emb), None, pool, false, (None, None)) {
+        Some((rows, _)) => rows,
+        None => pg_episode_leg(&mut pg_connect()?, &emb, "", None, pool)?,
+    };
+    let show = fresh_close_cards(rows, max, limit, &seen);
+    for (_, r) in &show { println!("[episode] {}", fmt_pg_row(r, 700)); }
+    if let (Some(p), false) = (seen_file, show.is_empty()) {
+        use std::io::Write as _;
+        let mut f = fs::OpenOptions::new().create(true).append(true).open(p)?;
+        for (k, _) in &show { writeln!(f, "{k}")?; }
+    }
+    Ok(())
+}
+
+/// `crs episode-check`: counts only, never the text. Exit code 3 when a card looks like it
+/// still shows a password, so a scheduler can stop itself.
+#[cfg(feature = "pg-backend")]
+fn cmd_episode_check(hours: i64) -> Result<()> {
+    let known = episode_known_secrets();
+    let mut pg = pg_connect()?;
+    let rows = pg.query(
+        "SELECT id, coalesce(verified,''), summary_embedding IS NOT NULL,
+                concat_ws(E'\\n', title, symptom, root_cause, fix, outcome, lesson, evidence, topic,
+                          array_to_string(identifiers, E'\\n'), dead_ends::text)
+         FROM msg_episode WHERE created > now() - make_interval(hours => $1::int) ORDER BY id", &[&(hours as i32)])?;
+    let exact = rows.iter().filter(|r| r.get::<_, String>(1) == "exact").count();
+    let embedded = rows.iter().filter(|r| r.get::<_, bool>(2)).count();
+    let leaks: Vec<i64> = rows.iter().filter(|r| looks_like_leak(&r.get::<_, String>(3), &known)).map(|r| r.get(0)).collect();
+    println!("cards={} exact={exact} embedded={embedded} suspicious={}", rows.len(), leaks.len());
+    if !leaks.is_empty() {
+        println!("suspicious card ids: {}", leaks.iter().map(i64::to_string).collect::<Vec<_>>().join(","));
+        std::process::exit(3);
+    }
+    Ok(())
+}
+
 /// Pull JSON objects out of the model's reply, tolerating fences or stray prose.
 #[cfg(feature = "pg-backend")]
 fn parse_episode_lines(reply: &str) -> Vec<EpisodeOut> {
@@ -7079,6 +7183,31 @@ mod episode_tests {
     }
 
     #[test]
+    fn close_cards_are_shown_once_and_only_cards() {
+        let row = |sid: &str, c: &str, d: f64| PgRow { id: Some(1), ts: None, project: "p".into(), session_id: sid.into(),
+            role: "user".into(), tool_name: None, content: c.into(), score: Some(d) };
+        let rows = || vec![row("s1", "plain message", 0.1), row("s1", "🧭 [事件] A — 真因:x", 0.2),
+                           row("s1", "🧭 [事件] B — 真因:y", 0.3), row("s2", "🧭 [事件] C — 真因:z", 0.5)];
+        let first = fresh_close_cards(rows(), 0.33, 2, &Default::default());
+        assert_eq!(first.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["s1|🧭 [事件] A", "s1|🧭 [事件] B"]);
+        let seen = [first[0].0.clone()].into_iter().collect();
+        assert_eq!(fresh_close_cards(rows(), 0.33, 2, &seen).len(), 1);
+    }
+
+    #[test]
+    fn leak_check_flags_passwords_and_not_paths_or_masks() {
+        for bad in ["密碼是 zz-Hidden99", "password: other-one1", "新密碼 `Abcd12345`", "密碼改成Qwer98765"] {
+            assert!(looks_like_leak(bad, &[]), "{bad}");
+        }
+        for ok in ["密碼: ***", "密碼放在 ~/.config/crs/env.sh2", "密碼在 crs at 12ab34cd 99", "密碼過期要重設",
+                   "password policy", "共 12345678 筆",
+                   "無密碼 AUTH-003", "密碼 R0123A45678.json"] {
+            assert!(!looks_like_leak(ok, &[]), "{ok}");
+        }
+        assert!(looks_like_leak("登入用 plainword 就好", &["plainword".to_string()]));
+    }
+
+    #[test]
     fn secrets_are_masked() {
         let known = vec!["Hunter2Secret".to_string()];
         let (t, h) = redact_secrets("ssh 用 Hunter2Secret 登入", &known);
@@ -7254,6 +7383,19 @@ fn main() -> Result<()> {
         Cmd::SkillList => cmd_skill_list(),
         Cmd::SkillSuggest { min_count, min_days, radius, covered, days } =>
             cmd_skill_suggest(min_count, min_days, radius, covered, days),
+        #[cfg(feature = "pg-backend")]
+        Cmd::CardNear { text, max, limit, seen, timeout } => {
+            // In here because Windows has no `timeout` command a hook could wrap this in.
+            if timeout > 0 {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(timeout));
+                    std::process::exit(124);
+                });
+            }
+            cmd_card_near(&text, max, limit, seen.as_deref())
+        }
+        #[cfg(feature = "pg-backend")]
+        Cmd::EpisodeCheck { hours } => cmd_episode_check(hours),
         #[cfg(feature = "pg-backend")]
         Cmd::EpisodeMissing { max_sessions, days, idle_hours, session, project_prefix, dry_run } =>
             cmd_episode_missing(max_sessions, days, idle_hours, session, project_prefix, dry_run),

@@ -47,6 +47,11 @@ sid=$(printf '%s' "$input" | jq -r '.session_id // empty')
 case "$prompt" in
   "<task-notification>"*|"[SYSTEM NOTIFICATION"*|"Another Claude session sent a message"*|"<system-reminder"*"Another Claude session sent a message"*) exit 0 ;;
 esac
+# The same notices with a line or two in front of them: look near the start only, so a
+# person quoting one further down still gets a lookup.
+case "${prompt:0:400}" in
+  *"<task-notification>"*|*"<agent-message"*) exit 0 ;;
+esac
 
 # Archive trigger — 4 categories merged:
 #   identity (.45 / 工號 / MAC / hostname / 是誰 / 誰的)
@@ -55,10 +60,17 @@ esac
 #             完成嗎 / 處理完 / 做完 / 還是 / 還沒 / 目前 / 現在 / 狀態)
 #   question (查 / 對到 / 為何 / 為什麼 / 怎麼 / 哪個 / 哪些 / 是不是 / 有沒有 /
 #             請問 / 可以嗎 / 能不能)
+#   trouble  (又壞 / 壞了 / 打不開 / 連不上 / 斷線 / 當機 / 變慢 / 中毒 / 過期 …) — "印表機又壞了"
+#             asks nothing, yet the last fix is what is needed. Left out on purpose: 失敗, 錯誤,
+#             error, 卡住, 無法 — in two weeks of real prompts those were mostly about the task at hand.
+#   No bracket expressions with CJK here: they break when the hook runs in the C locale.
 ARCHIVE_TRIGGER='\.[0-9]{1,3}|工號|MAC|hostname|是誰|誰的|上次|之前|歷史|曾經|以前|當初|先前|昨天|早上|前幾天|修了嗎|修好了|完成了|處理了|解了|搞定了|fixed|resolved|完成嗎|處理完|做完|還是|還沒|目前|現在|狀態|查|對到|為何|為什麼|怎麼|哪個|哪些|是不是|有沒有|請問|可以嗎|能不能'
+TROUBLE_TRIGGER='又壞|又不|又斷|又掛|又當|又慢|又變|又卡|又滿|又出|又中|壞了|壞掉|故障|當機|當掉|掛了|掛掉|斷線|斷網|連不上|連不到|上不了|打不開|開不了|開不起來|打不出去|不能用|不能印|不能連|不能開|不能登|不能上網|登不進|登不上|登入不了|進不去|印不出|收不到|跑不動|變慢|很慢|好慢|沒反應|沒聲音|沒畫面|沒網路|出錯|報錯|中毒|病毒|藍屏|過期'
 
-if ! printf '%s' "$prompt" | grep -qE "$ARCHIVE_TRIGGER"; then
-    exit 0
+if ! printf '%s' "$prompt" | grep -qE "$ARCHIVE_TRIGGER|$TROUBLE_TRIGGER"; then
+    FULL=0
+else
+    FULL=1
 fi
 
 # Resolve crs binary: prefer ~/bin/crs (symlink installed by install.sh),
@@ -69,6 +81,32 @@ elif [ -x "$HOME/claude-archive/crs/target/release/crs" ]; then
     CRS="$HOME/claude-archive/crs/target/release/crs"
 else
     # crs not installed — silently skip
+    exit 0
+fi
+
+# No trigger word: compare the sentence with the episode cards (~0.5s) and hand over a card
+# only when one is really close. Words miss "iPhone 已關掉 wifi，測試一下" though the same
+# thing was solved before; meaning alone misses "印表機又壞了" (0.415, as far as "貓不見了").
+# Not a full lookup, so it unlocks nothing. CRS_CARD_NEAR=0 turns it off.
+if [ "$FULL" = 0 ]; then
+    [ "${CRS_CARD_NEAR:-1}" = 0 ] && exit 0
+    { [ ${#prompt} -lt 6 ] || [ ${#prompt} -gt 400 ]; } && exit 0
+    CARD_COOLDOWN="/tmp/claude-cardnear-cooldown"
+    if [ -f "$CARD_COOLDOWN" ]; then
+        mtime=$(stat -f %m "$CARD_COOLDOWN" 2>/dev/null || stat -c %Y "$CARD_COOLDOWN" 2>/dev/null || echo 0)
+        [ "$(( $(date +%s) - mtime ))" -lt 180 ] && exit 0
+        rm -f "$CARD_COOLDOWN"
+    fi
+    if command -v timeout >/dev/null 2>&1; then cap="timeout 3"
+    elif command -v gtimeout >/dev/null 2>&1; then cap="gtimeout 3"
+    elif command -v perl >/dev/null 2>&1; then cap="perl -e alarm(3);exec(@ARGV)"
+    else exit 0; fi
+    cards=$($cap "$CRS" card-near --seen "/tmp/claude-cards-seen-${sid:-none}" -- "$prompt" 2>/dev/null); rc=$?
+    [ "$rc" -ge 124 ] && { : > "$CARD_COOLDOWN"; exit 0; }
+    [ "$rc" -ne 0 ] || [ -z "$cards" ] && exit 0
+    jq -n --arg c "Something close to this was handled before (episode cards, found by meaning; ignore if unrelated):
+
+$cards" '{hookSpecificOutput:{hookEventName:"UserPromptSubmit",additionalContext:$c}}'
     exit 0
 fi
 
