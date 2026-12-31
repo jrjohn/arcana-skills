@@ -322,6 +322,31 @@ Most of the 2026-05-04 v1.7.3 audit roadmap shipped in v1.8.0–v1.13.0. What's 
 
 ## What's new
 
+### v1.36.0 — osearch's word leg and dates actually work (PG backend)
+
+Found by replaying one day of real searches (6 manual + 21 automatic):
+
+- **The pin (word) leg returned 0 rows on all six questions.** It required every word of
+  the question in one message. When strict matching finds fewer than 5 rows it now keeps
+  the rare words (rarity from PG's own column statistics) and ranks rows by how many they
+  contain. `CRS_PIN_STRICT=1` is the control arm.
+- **"昨天 …" searched all time.** The date was parsed and printed but never sent to
+  `pgsearchd`. It is now, in the asker's time zone; "12月" asked in January means last
+  year; an empty range falls back to all dates and says so.
+- **`csearch 'a OR b'` returned nothing.** AND / OR / NOT / parentheses are now operators.
+- **Background-task notices no longer trigger a lookup** (13 of the 21, none useful).
+- Chinese `csearch` is about 3x faster: parallel workers cost ~1.2s each to start on
+  a database with pg_jieba, for lookups that take milliseconds.
+- **Smaller vector index, used when present.** `msg_emb_half_idx` / `msg_distilled_half_idx`
+  (`halfvec`, about a third of the size) keep the graph in memory as the archive grows.
+  Build steps in references/pg-backend.md; instances without them keep the old plan.
+- `importance-backfill` and `distill-init` look before running DDL. `IF NOT EXISTS` locks
+  the table even when there is nothing to do, every 15 minutes.
+- `hnsw.ef_search` is capped at pgvector's limit of 1000; asking for 1800 failed silently.
+
+37 labelled incidents, k=10: success 0.838 → 0.838, MRR 0.593 → 0.608.
+Restart `pgsearchd` after upgrading: an old daemon ignores the date.
+
 ### v1.35.0 — every uploaded row records which Claude account sent it
 
 `msg` gains `claude_email` and `claude_org`, read from the uploader's `~/.claude.json`

@@ -532,3 +532,24 @@ crs episode-missing --max-sessions 30 --days 90 --project-prefix=-Users-$(id -un
 Env: `CRS_EPISODE_MODEL` (default `sonnet`), `CRS_EPISODE_MAX_OUTPUT` (output-token budget per run, default 200000), `CRS_EPISODE_TIMEOUT` (per call, default 900s), `CRS_CLAUDE_BIN`.
 `claude -p` is run in an empty temp directory with `--no-session-persistence` and `--setting-sources project`: no user hooks, no tools, and no transcript — otherwise the extraction itself would be archived and become next night's input.
 A failed call (`is_error`, timeout, non-JSON) leaves `seq_done` untouched; the session is retried the next night.
+
+## Smaller vector indexes (`halfvec`, v1.36.0)
+
+An HNSW search jumps to about a thousand scattered pages. Once the index no longer fits in
+memory those jumps hit the disk (measured: 40% of `msg_distilled_hnsw` page reads missed
+shared buffers). Storing 16-bit numbers makes the index about a third of the size; on 6,000
+real embeddings recall@10 against exact search was 0.98 instead of 1.00.
+
+```sql
+SET statement_timeout = 0; SET deadlock_timeout = '1h';   -- lose no build to a short DDL
+SET maintenance_work_mem = '2GB'; SET max_parallel_maintenance_workers = 1;
+CREATE INDEX CONCURRENTLY msg_distilled_half_idx ON msg_distilled
+  USING hnsw ((summary_embedding::halfvec(1024)) halfvec_cosine_ops);
+CREATE INDEX CONCURRENTLY msg_emb_half_idx ON msg
+  USING hnsw ((embedding::halfvec(1024)) halfvec_cosine_ops);
+```
+
+- Run it one at a time, on an idle host. A failed build leaves an invalid index: drop it.
+- Upgrade every client to v1.36.0 first: older ones run table-locking DDL every 15 minutes.
+- Restart `pgsearchd` afterwards: it checks for the index once per process.
+- Drop the full-size index only after every client is on v1.36.0; older ones have no other.

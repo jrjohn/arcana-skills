@@ -40,6 +40,11 @@ sid=$(printf '%s' "$input" | jq -r '.session_id // empty')
 [ -z "$prompt" ] && exit 0
 [ ${#prompt} -lt 4 ] && exit 0
 
+# "Background task finished" notices arrive through the same event as typed prompts,
+# and their wrapper text trips the trigger words. Searching for one only finds older
+# notices (2026-12-30: 13 of 21 automatic lookups, none useful).
+case "$prompt" in "<task-notification>"*) exit 0 ;; esac
+
 # Archive trigger — 4 categories merged:
 #   identity (.45 / 工號 / MAC / hostname / 是誰 / 誰的)
 #   history  (上次 / 之前 / 歷史 / 曾經 / 以前 / 當初 / 先前 / 昨天 / 早上 / 前幾天)

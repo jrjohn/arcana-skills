@@ -1005,6 +1005,7 @@ fn cmd_vsearch_since(
     let http = http_client()?;
     let qemb = embed_pg_query(&http, query)?;
     let lit = vec_literal(&qemb);
+    let near = nearest(&mut pg, "msg_emb_half_idx", "embedding", &lit);
 
     let since = Utc::now() - chrono::Duration::hours(hours);
     let proj_pat = format!("%{}%", project);
@@ -1012,7 +1013,7 @@ fn cmd_vsearch_since(
     let sql = format!(
         "SELECT ts, role, COALESCE(tool_name,'-') AS tool,
                 content,
-                embedding <=> '{lit}'::vector AS dist
+                {near} AS dist
          FROM msg
          WHERE project LIKE $1
            AND ts >= $2
@@ -1022,8 +1023,8 @@ fn cmd_vsearch_since(
            AND content NOT LIKE '[TOOL_USE%'
            AND content NOT LIKE '[THINKING%'
            AND content NOT LIKE '<%'
-           AND embedding <=> '{lit}'::vector <= $5
-         ORDER BY embedding <=> '{lit}'::vector
+           AND {near} <= $5
+         ORDER BY {near}
          LIMIT $6"
     );
     let rows = pg.query(
@@ -3667,6 +3668,199 @@ struct PgRow {
     score: Option<f64>,
 }
 
+/// Boolean csearch on PG: `A AND B`, `A OR B`, `NOT C`, parentheses, "quoted group".
+/// PG's `plainto_tsquery` has no operators — it read OR as one more word the row had
+/// to contain, so `x OR ACME` returned nothing while `ACME` alone filled the page
+/// (found 2026-12-31). Returns None when the query uses no uppercase operator, or does
+/// not parse, or would only exclude: those keep the plain every-word-must-match path.
+#[cfg(feature = "pg-backend")]
+#[derive(Debug, PartialEq)]
+enum FtsTok { Open, Close, And, Or, Not, Leaf(String) }
+
+#[cfg(feature = "pg-backend")]
+struct FtsBool { leaves: Vec<String>, template: String, has_not: bool }
+
+#[cfg(feature = "pg-backend")]
+fn fts_tokens(query: &str) -> Vec<FtsTok> {
+    fn flush(word: &mut String, out: &mut Vec<FtsTok>) {
+        if word.is_empty() { return; }
+        out.push(match word.as_str() {
+            "AND" => FtsTok::And, "OR" => FtsTok::Or, "NOT" => FtsTok::Not,
+            _ => FtsTok::Leaf(word.clone()),
+        });
+        word.clear();
+    }
+    let (mut out, mut word) = (Vec::new(), String::new());
+    let mut chars = query.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                flush(&mut word, &mut out);
+                let quoted: String = chars.by_ref().take_while(|&q| q != '"').collect();
+                if !quoted.trim().is_empty() { out.push(FtsTok::Leaf(quoted)); }
+            }
+            '(' => { flush(&mut word, &mut out); out.push(FtsTok::Open); }
+            ')' => { flush(&mut word, &mut out); out.push(FtsTok::Close); }
+            c if c.is_whitespace() => flush(&mut word, &mut out),
+            c => word.push(c),
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
+#[cfg(feature = "pg-backend")]
+fn parse_fts_bool(query: &str) -> Option<FtsBool> {
+    // Each parser returns (template, matches_something): the flag is false for a
+    // purely negative expression, which would make the index walk every row.
+    fn or(t: &[FtsTok], i: &mut usize, leaves: &mut Vec<String>) -> Option<(String, bool)> {
+        let (mut sql, mut positive) = and(t, i, leaves)?;
+        while t.get(*i) == Some(&FtsTok::Or) {
+            *i += 1;
+            let (rhs, p) = and(t, i, leaves)?;
+            sql = format!("({sql} || {rhs})");
+            positive = positive && p;
+        }
+        Some((sql, positive))
+    }
+    fn and(t: &[FtsTok], i: &mut usize, leaves: &mut Vec<String>) -> Option<(String, bool)> {
+        let (mut sql, mut positive) = unary(t, i, leaves)?;
+        loop {
+            match t.get(*i) {
+                Some(FtsTok::And) => *i += 1,
+                Some(FtsTok::Not | FtsTok::Open | FtsTok::Leaf(_)) => {}
+                _ => return Some((sql, positive)),
+            }
+            let (rhs, p) = unary(t, i, leaves)?;
+            sql = format!("({sql} && {rhs})");
+            positive = positive || p;
+        }
+    }
+    fn unary(t: &[FtsTok], i: &mut usize, leaves: &mut Vec<String>) -> Option<(String, bool)> {
+        let tok = t.get(*i)?;
+        *i += 1;
+        match tok {
+            FtsTok::Not => { let (sql, _) = unary(t, i, leaves)?; Some((format!("(!! {sql})"), false)) }
+            FtsTok::Open => {
+                let inner = or(t, i, leaves)?;
+                if t.get(*i) != Some(&FtsTok::Close) { return None; }
+                *i += 1;
+                Some(inner)
+            }
+            FtsTok::Leaf(w) => {
+                leaves.push(w.clone());
+                Some((format!("plainto_tsquery('@CFG@', ($1::text[])[{}])", leaves.len()), true))
+            }
+            _ => None,
+        }
+    }
+    let toks = fts_tokens(query);
+    if !toks.iter().any(|t| matches!(t, FtsTok::And | FtsTok::Or | FtsTok::Not)) { return None; }
+    let (mut i, mut leaves) = (0, Vec::new());
+    let (template, positive) = or(&toks, &mut i, &mut leaves)?;
+    if i != toks.len() || !positive { return None; }
+    let has_not = toks.contains(&FtsTok::Not);
+    Some(FtsBool { leaves, template, has_not })
+}
+
+/// One lexeme as tsquery text. Quoted, so `:`, `&`, `!` inside it are not operators.
+#[cfg(feature = "pg-backend")]
+fn tsquery_literal(lexeme: &str) -> String {
+    format!("'{}'", lexeme.replace('\\', "\\\\").replace('\'', "''"))
+}
+
+#[cfg(feature = "pg-backend")]
+fn has_cjk(s: &str) -> bool {
+    s.chars().any(|c| matches!(c as u32, 0x3400..=0x9FFF | 0xF900..=0xFAFF))
+}
+
+/// osearch's pin leg. A whole question almost never has every word in one message, so
+/// the strict leg returned 0 rows on all six real questions replayed against it and
+/// osearch ran on meaning alone. When strict finds too little, keep only the RARE words
+/// of the question (rarity from PG's own column statistics — no extra table, no LLM)
+/// and rank rows by how many of them they contain, rarer words counting more.
+#[cfg(feature = "pg-backend")]
+fn pg_pin(client: &mut postgres::Client, query: &str, project: Option<&str>, limit: usize, include_img: bool,
+          since: Option<chrono::DateTime<Utc>>, until: Option<chrono::DateTime<Utc>>) -> Result<Vec<PgRow>> {
+    const ENOUGH: usize = 5;
+    let mut rows = pg_fts(client, query, project, limit, include_img, since, until)?;
+    if rows.len() >= ENOUGH { return Ok(rows); }
+    let seen: std::collections::HashSet<Option<i64>> = rows.iter().map(|r| r.id).collect();
+    let relaxed = pg_fts_rare_words(client, query, project, limit, since, until)?;
+    rows.extend(relaxed.into_iter().filter(|r| !seen.contains(&r.id)));
+    rows.truncate(limit);
+    Ok(rows)
+}
+
+#[cfg(feature = "pg-backend")]
+fn pg_fts_rare_words(client: &mut postgres::Client, query: &str, project: Option<&str>, limit: usize,
+                     since: Option<chrono::DateTime<Utc>>, until: Option<chrono::DateTime<Utc>>) -> Result<Vec<PgRow>> {
+    const MAX_WORDS: usize = 6;
+    const COMMON: f32 = 0.01; // in more than 1% of messages: says nothing about this question
+    // High on purpose. "Newest N per word" pushes an old answer out as newer mentions of
+    // the word pile up; every match is read to sort by date anyway, so a low cap saves
+    // nothing. This only bounds the worst case.
+    const PER_WORD: i64 = 5000;
+    // CJK words come from the jieba side, everything else from the simple side — the
+    // same split the two indexes already have.
+    let words = client.query(
+        "WITH w AS (
+             SELECT 'simple' AS cfg, lexeme FROM unnest(to_tsvector('simple', $1))
+             UNION ALL
+             SELECT 'jiebacfg', lexeme FROM unnest(to_tsvector('jiebacfg', $1))
+         ), f AS (
+             SELECT CASE tablename WHEN 'msg' THEN 'simple' ELSE 'jiebacfg' END AS cfg,
+                    unnest(most_common_elems::text::text[]) AS lexeme, unnest(most_common_elem_freqs) AS freq
+             FROM pg_stats
+             WHERE schemaname = 'public'
+               AND ((tablename = 'msg' AND attname = 'content_tsv') OR (tablename = 'msg_jieba' AND attname = 'cj'))
+         )
+         SELECT w.cfg, w.lexeme, COALESCE(f.freq, 0)::real FROM w LEFT JOIN f USING (cfg, lexeme)", &[&query])?;
+    let mut picked: Vec<(String, String, f32)> = words.iter()
+        .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1), r.get::<_, f32>(2)))
+        .filter(|(cfg, w, freq)| (cfg == "jiebacfg") == has_cjk(w) && w.chars().count() >= 2 && *freq < COMMON)
+        .collect();
+    // Rarest first; between equally rare words the longer one is the more specific.
+    picked.sort_by(|a, b| a.2.total_cmp(&b.2).then(b.1.len().cmp(&a.1.len())));
+    picked.truncate(MAX_WORDS);
+    if picked.is_empty() { return Ok(Vec::new()); }
+    let lexemes: Vec<String> = picked.iter().map(|p| tsquery_literal(&p.1)).collect();
+    let legs: Vec<String> = picked.iter().enumerate().map(|(i, (cfg, _, freq))| {
+        let weight = (1.0 / f64::from(freq.max(0.0005))).ln();
+        // The words are already segmented, so they go in as tsquery literals: calling
+        // `plainto_tsquery('jiebacfg', …)` again would only repeat the segmentation.
+        // `id + 0` keeps the planner on the word index, not a backward primary-key walk.
+        let from = if cfg == "simple" {
+            format!("msg WHERE content_tsv @@ (($1::text[])[{}])::tsquery", i + 1)
+        } else {
+            format!("(SELECT id AS jid FROM msg_jieba WHERE cj @@ (($1::text[])[{}])::tsquery
+                      ORDER BY id + 0 DESC
+                      -- a date or project filter comes later: cutting here would hide old rows
+                      LIMIT CASE WHEN $2::text IS NULL AND $4::timestamptz IS NULL AND $5::timestamptz IS NULL THEN {PER_WORD} END) j JOIN msg ON msg.id = j.jid WHERE true", i + 1)
+        };
+        format!("(SELECT id, ts, {weight:.3}::float8 AS w FROM {from}
+                   AND role IN ('user', 'assistant')
+                   AND ($2::text IS NULL OR project LIKE $2)
+                   AND ($4::timestamptz IS NULL OR ts + interval '0' >= $4) AND ($5::timestamptz IS NULL OR ts + interval '0' <= $5)
+                 ORDER BY ts DESC LIMIT {PER_WORD})")
+    }).collect();
+    // One shared word is a coincidence once the question has three rare ones.
+    let min_words: i64 = if picked.len() >= 3 { 2 } else { 1 };
+    let sql = format!(
+        "WITH hit AS ({}),
+         best AS (SELECT id, max(ts) AS ts, sum(w) AS score FROM hit GROUP BY id
+                  HAVING count(*) >= {min_words} ORDER BY sum(w) DESC, max(ts) DESC LIMIT $3)
+         SELECT m.id, m.ts, m.project, m.session_id, m.role, m.tool_name, m.content
+         FROM best b JOIN msg m USING (id) ORDER BY b.score DESC, b.ts DESC", legs.join(" UNION ALL "));
+    let proj_like: Option<String> = project.map(|p| format!("%{p}%"));
+    let rows = client.query(&sql, &[&lexemes, &proj_like, &(limit as i64), &since, &until])?;
+    let mut contents = std::collections::HashSet::new();
+    Ok(rows.iter().map(|r| PgRow {
+        id: r.get(0), ts: r.get(1), project: r.get(2), session_id: r.get(3),
+        role: r.get(4), tool_name: r.get(5), content: r.get(6), score: None,
+    }).filter(|r| contents.insert(r.content.clone())).collect())
+}
+
 #[cfg(feature = "pg-backend")]
 fn pg_fts(client: &mut postgres::Client, query: &str, project: Option<&str>, limit: usize, include_img: bool,
           since: Option<chrono::DateTime<Utc>>, until: Option<chrono::DateTime<Utc>>) -> Result<Vec<PgRow>> {
@@ -3688,6 +3882,9 @@ fn pg_fts(client: &mut postgres::Client, query: &str, project: Option<&str>, lim
     // fast (newest 300 "interrupted" rows = 61 distinct contents), so keep >=4x margin
     // over that worst case: 20 candidates per requested row, never fewer than 400.
     let cap = ((limit * 20).max(400)) as i64;
+    // `ts + interval '0'` hides the date from the ts index on purpose. For one day the
+    // planner walked every message of that day and unpacked its text to look for the word
+    // (>25s for "昨天 …"); the word index first, then the date, takes milliseconds.
     let sql = if include_img {
         "WITH msg_cand AS MATERIALIZED (
              -- Candidates carry ONLY (id, ts). The old query carried full content through
@@ -3700,7 +3897,7 @@ fn pg_fts(client: &mut postgres::Client, query: &str, project: Option<&str>, lim
              WHERE content_tsv @@ plainto_tsquery('simple', $1)
                AND role IN ('user', 'assistant')
                AND ($2::text IS NULL OR project LIKE $2)
-               AND ($4::timestamptz IS NULL OR ts >= $4) AND ($5::timestamptz IS NULL OR ts <= $5)
+               AND ($4::timestamptz IS NULL OR ts + interval '0' >= $4) AND ($5::timestamptz IS NULL OR ts + interval '0' <= $5)
              UNION
              -- Split from the tsv leg so each side hits its own GIN index
              -- (msg_tsv_idx / msg_jieba_cj_idx); an OR here falls back to a Seq Scan.
@@ -3708,7 +3905,7 @@ fn pg_fts(client: &mut postgres::Client, query: &str, project: Option<&str>, lim
              WHERE id IN (SELECT id FROM msg_jieba WHERE cj @@ plainto_tsquery('jiebacfg', $1))
                AND role IN ('user', 'assistant')
                AND ($2::text IS NULL OR project LIKE $2)
-               AND ($4::timestamptz IS NULL OR ts >= $4) AND ($5::timestamptz IS NULL OR ts <= $5)
+               AND ($4::timestamptz IS NULL OR ts + interval '0' >= $4) AND ($5::timestamptz IS NULL OR ts + interval '0' <= $5)
          ),
          msg_recent AS (
              SELECT m.id, m.ts, m.project, m.session_id, m.role, m.tool_name, m.content
@@ -3720,7 +3917,7 @@ fn pg_fts(client: &mut postgres::Client, query: &str, project: Option<&str>, lim
              FROM image_ocr
              WHERE content_tsv @@ plainto_tsquery('simple', $1)
                AND ($2::text IS NULL OR project LIKE $2)
-               AND ($4::timestamptz IS NULL OR ts >= $4) AND ($5::timestamptz IS NULL OR ts <= $5)
+               AND ($4::timestamptz IS NULL OR ts + interval '0' >= $4) AND ($5::timestamptz IS NULL OR ts + interval '0' <= $5)
          ),
          hits AS (
              SELECT * FROM msg_recent
@@ -3746,7 +3943,7 @@ fn pg_fts(client: &mut postgres::Client, query: &str, project: Option<&str>, lim
              WHERE content_tsv @@ plainto_tsquery('simple', $1)
                AND role IN ('user', 'assistant')
                AND ($2::text IS NULL OR project LIKE $2)
-               AND ($4::timestamptz IS NULL OR ts >= $4) AND ($5::timestamptz IS NULL OR ts <= $5)
+               AND ($4::timestamptz IS NULL OR ts + interval '0' >= $4) AND ($5::timestamptz IS NULL OR ts + interval '0' <= $5)
              UNION
              -- Split from the tsv leg so each side hits its own GIN index
              -- (msg_tsv_idx / msg_jieba_cj_idx); an OR here falls back to a Seq Scan.
@@ -3754,7 +3951,7 @@ fn pg_fts(client: &mut postgres::Client, query: &str, project: Option<&str>, lim
              WHERE id IN (SELECT id FROM msg_jieba WHERE cj @@ plainto_tsquery('jiebacfg', $1))
                AND role IN ('user', 'assistant')
                AND ($2::text IS NULL OR project LIKE $2)
-               AND ($4::timestamptz IS NULL OR ts >= $4) AND ($5::timestamptz IS NULL OR ts <= $5)
+               AND ($4::timestamptz IS NULL OR ts + interval '0' >= $4) AND ($5::timestamptz IS NULL OR ts + interval '0' <= $5)
          ),
          hits AS (
              SELECT m.id, m.ts, m.project, m.session_id, m.role, m.tool_name, m.content
@@ -3768,7 +3965,24 @@ fn pg_fts(client: &mut postgres::Client, query: &str, project: Option<&str>, lim
          SELECT id, ts, project, session_id, role, tool_name, content
          FROM deduped ORDER BY ts DESC LIMIT $3"
     };
-    let rows = client.query(sql, &[&query, &proj_like, &(limit as i64), &since, &until, &cap])?;
+    // Starting a parallel worker costs ~1.2s on this database (each one loads the jieba
+    // dictionary) while the index lookup itself takes milliseconds: EXPLAIN ANALYZE,
+    // 2026-12-31, 3 Chinese words = 3.7s of worker start-up. Plain SET like pg_vec's.
+    client.execute("SET max_parallel_workers_per_gather = 0", &[]).ok();
+    let rows = match parse_fts_bool(query) {
+        None => client.query(sql, &[&query, &proj_like, &(limit as i64), &since, &until, &cap])?,
+        Some(b) => {
+            let expr = |cfg: &str| format!("({})", b.template.replace("@CFG@", cfg));
+            // The simple index cannot see a Chinese word inside a sentence, so it would
+            // let through rows that `NOT 中文` must exclude: leave those to jieba.
+            let simple = if b.has_not && b.leaves.iter().any(|l| has_cjk(l)) {
+                format!("({} && NULL::tsquery)", expr("simple"))
+            } else { expr("simple") };
+            let sql = sql.replace("plainto_tsquery('simple', $1)", &simple)
+                         .replace("plainto_tsquery('jiebacfg', $1)", &expr("jiebacfg"));
+            client.query(&sql, &[&b.leaves, &proj_like, &(limit as i64), &since, &until, &cap])?
+        }
+    };
     Ok(rows.iter().map(|r| PgRow {
         id: r.get(0),
         ts: r.get(1),
@@ -3779,6 +3993,43 @@ fn pg_fts(client: &mut postgres::Client, query: &str, project: Option<&str>, lim
         content: r.get(6),
         score: None,
     }).collect())
+}
+
+/// pgvector rejects `hnsw.ef_search` above 1000. The SET's error was ignored, so asking
+/// for 1800 (every automatic lookup did) silently left whatever value was there before.
+#[cfg(feature = "pg-backend")]
+const HNSW_EF_MAX: i64 = 1000;
+
+/// How many nearest rows an undated search looks at. 600 is what the 37-incident
+/// evaluation runs with; more only means more random disk reads.
+#[cfg(feature = "pg-backend")]
+fn hnsw_candidates(limit: usize) -> i64 {
+    (limit as i64 * 20).clamp(100, 600)
+}
+
+/// SQL for "distance from `column` to the query". Uses the 16-bit (`halfvec`) index when
+/// this database has it: a third of the size, so it stays in memory. The expression must
+/// match the index definition exactly, and an instance without the index must keep the
+/// `vector` form or it would scan the whole table. Checked once per process: restart
+/// `pgsearchd` after creating or dropping one.
+#[cfg(feature = "pg-backend")]
+fn nearest(client: &mut postgres::Client, index: &'static str, column: &str, lit: &str) -> String {
+    static KNOWN: std::sync::Mutex<Vec<(&'static str, bool)>> = std::sync::Mutex::new(Vec::new());
+    let known = KNOWN.lock().ok().and_then(|k| k.iter().find(|(n, _)| *n == index).map(|(_, v)| *v));
+    let half = known.unwrap_or_else(|| {
+        match client.query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_index WHERE indexrelid = to_regclass($1::text) AND indisvalid)", &[&index]) {
+            Ok(r) => { let v: bool = r.get(0); if let Ok(mut k) = KNOWN.lock() { k.push((index, v)); } v }
+            Err(_) => false,
+        }
+    });
+    nearest_sql(half, column, lit)
+}
+
+#[cfg(feature = "pg-backend")]
+fn nearest_sql(half: bool, column: &str, lit: &str) -> String {
+    if half { format!("({column}::halfvec(1024)) <=> '{lit}'::halfvec(1024)") }
+    else { format!("{column} <=> '{lit}'::vector") }
 }
 
 #[cfg(feature = "pg-backend")]
@@ -3805,24 +4056,21 @@ fn pg_vec(client: &mut postgres::Client, http: &reqwest::blocking::Client, query
     let emb = embed_pg_query(http, query)?;
     let lit = vec_literal(&emb);
     let proj_like: Option<String> = project.map(|p| format!("%{}%", p));
-    let over_fetch = ((limit * 20).max(100)) as i64;
+    let dated = since.is_some() || until.is_some();
+    // Dates are filtered after the walk, so a dated search looks at the widest list.
+    let over_fetch = if dated { HNSW_EF_MAX } else { hnsw_candidates(limit) };
+    let near = nearest(client, "msg_emb_half_idx", "embedding", &lit);
     // ef_search: pgvector HNSW. Raise so HNSW returns up to over_fetch rows
     // (default 40 caps how many candidates the index walk surfaces). Plain
     // SET (not SET LOCAL) — we are not in a txn; SET persists on this pooled
     // connection but every vsearch resets to the same value, so no leak.
-    let ef = std::cmp::max(over_fetch as i32, 100);
+    let ef = over_fetch.clamp(100, HNSW_EF_MAX);
     client.execute(&format!("SET hnsw.ef_search = {ef}"), &[]).ok();
-    // Date-filtered HNSW: pgvector post-filters, so a selective ts predicate can
-    // drop every ef_search candidate → 0 rows. iterative_scan re-walks the graph
-    // until enough filtered rows are found (~+3ms warm; measured). Only when a date
-    // filter is active — reset to off otherwise so unfiltered/project-only queries
-    // keep today's exact fast path on this pooled connection.
-    if since.is_some() || until.is_some() {
-        client.execute("SET hnsw.iterative_scan = 'relaxed_order'", &[]).ok();
-        client.execute("SET hnsw.max_scan_tuples = 20000", &[]).ok();
-    } else {
-        client.execute("SET hnsw.iterative_scan = 'off'", &[]).ok();
-    }
+    // Dates: take the nearest HNSW_EF_MAX rows, then keep the ones in range. The former
+    // iterative scan (up to 20,000 rows, each a random read) ran past the 12s hook limit
+    // on a busy host as soon as dates really reached this query (2026-12-31). A narrow
+    // range can return fewer rows here; the pin leg applies the date inside its index
+    // search and fills in.
     // v1.15+: image_ocr UNION'd in with dist × 1.10 (~score × 0.91 de-emphasis)
     // so UI-screenshot noise doesn't crowd out real conversation rows while
     // still letting data-heavy screenshots (logs, tables) appear in top-N
@@ -3832,12 +4080,11 @@ fn pg_vec(client: &mut postgres::Client, http: &reqwest::blocking::Client, query
         format!(
             "WITH msg_knn AS MATERIALIZED (
                  SELECT id, ts, project, session_id, role, tool_name, content,
-                        embedding <=> '{lit}'::vector AS dist
+                        {near} AS dist
                  FROM msg
                  WHERE embedding IS NOT NULL
                    AND ($1::text IS NULL OR project LIKE $1)
-                   AND ($4::timestamptz IS NULL OR ts >= $4) AND ($5::timestamptz IS NULL OR ts <= $5)
-                 ORDER BY embedding <=> '{lit}'::vector
+                 ORDER BY {near}
                  LIMIT $2
              ),
              img_knn AS MATERIALIZED (
@@ -3847,14 +4094,14 @@ fn pg_vec(client: &mut postgres::Client, http: &reqwest::blocking::Client, query
                  FROM image_ocr
                  WHERE embedding IS NOT NULL
                    AND ($1::text IS NULL OR project LIKE $1)
-                   AND ($4::timestamptz IS NULL OR ts >= $4) AND ($5::timestamptz IS NULL OR ts <= $5)
                  ORDER BY embedding <=> '{lit}'::vector
                  LIMIT $2
              ),
              knn AS (
                  SELECT * FROM msg_knn UNION ALL SELECT * FROM img_knn
              ),
-             filt AS (SELECT * FROM knn WHERE role IN ('user', 'assistant', 'image_ocr')),
+             filt AS (SELECT * FROM knn WHERE role IN ('user', 'assistant', 'image_ocr')
+                        AND ($4::timestamptz IS NULL OR ts >= $4) AND ($5::timestamptz IS NULL OR ts <= $5)),
              dedup AS (
                  SELECT DISTINCT ON (content) id, ts, project, session_id, role, tool_name, content, dist
                  FROM filt
@@ -3869,15 +4116,15 @@ fn pg_vec(client: &mut postgres::Client, http: &reqwest::blocking::Client, query
         format!(
             "WITH knn AS MATERIALIZED (
                  SELECT id, ts, project, session_id, role, tool_name, content,
-                        embedding <=> '{lit}'::vector AS dist
+                        {near} AS dist
                  FROM msg
                  WHERE embedding IS NOT NULL
                    AND ($1::text IS NULL OR project LIKE $1)
-                   AND ($4::timestamptz IS NULL OR ts >= $4) AND ($5::timestamptz IS NULL OR ts <= $5)
-                 ORDER BY embedding <=> '{lit}'::vector
+                 ORDER BY {near}
                  LIMIT $2
              ),
-             filt AS (SELECT * FROM knn WHERE role IN ('user', 'assistant')),
+             filt AS (SELECT * FROM knn WHERE role IN ('user', 'assistant')
+                        AND ($4::timestamptz IS NULL OR ts >= $4) AND ($5::timestamptz IS NULL OR ts <= $5)),
              dedup AS (
                  SELECT DISTINCT ON (content) id, ts, project, session_id, role, tool_name, content, dist
                  FROM filt
@@ -4089,16 +4336,21 @@ fn handle_client(
     // include_img defaults to TRUE (v1.15+) when absent — older clients keep working.
     let include_img = req.get("include_img").and_then(|v| v.as_bool()).unwrap_or(true);
 
+    let day = |k: &str| req.get(k).and_then(|v| v.as_str())
+        .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok()).map(|d| d.with_timezone(&Utc));
+    let (since, until) = (day("since"), day("until"));
+
     let t0 = std::time::Instant::now();
     let mut conn = pool.get()?;
     let rows = match mode {
-        "vec" => pg_vec(&mut *conn, &http, query, project, limit, include_img, None, None)?,
+        "vec" => pg_vec(&mut *conn, &http, query, project, limit, include_img, since, until)?,
+        "pin" => pg_pin(&mut *conn, query, project, limit, include_img, since, until)?,
         "hybrid" => pg_hybrid(&mut *conn, &http, query, project, limit, include_img)?,
         // osearch's orient leg. Added 2026-07-30 so all three legs share the pool:
         // without it the orient leg had no daemon path and opened a direct TLS
         // connection every time (connect 613ms direct against 2ms via the socket).
         "orient" => pg_distill_orient(&mut *conn, &http, query, project, limit)?,
-        _ => pg_fts(&mut *conn, query, project, limit, include_img, None, None)?,
+        _ => pg_fts(&mut *conn, query, project, limit, include_img, since, until)?,
     };
     let query_ms = t0.elapsed().as_millis();
 
@@ -4307,8 +4559,13 @@ fn cmd_pgsearchd(pool_size: u32) -> Result<()> {
     Ok(())
 }
 
+/// (since, until), both optional. Until 2026-12-31 the daemon request had no such field,
+/// so "昨天 …" was parsed, announced, and then searched over all time.
+#[cfg(feature = "pg-backend")]
+type DateRange = (Option<chrono::DateTime<Utc>>, Option<chrono::DateTime<Utc>>);
+
 #[cfg(all(feature = "pg-backend", unix))]
-fn try_daemon(mode: &str, query: &str, project: Option<&str>, limit: usize, include_img: bool) -> Option<(Vec<PgRow>, u128)> {
+fn try_daemon(mode: &str, query: &str, project: Option<&str>, limit: usize, include_img: bool, range: DateRange) -> Option<(Vec<PgRow>, u128)> {
     use std::io::{BufRead, BufReader, Write};
     let sock_path = pgsearchd_socket_path().ok()?;
     if !sock_path.exists() { return None; }
@@ -4319,6 +4576,7 @@ fn try_daemon(mode: &str, query: &str, project: Option<&str>, limit: usize, incl
     let req = serde_json::json!({
         "mode": mode, "query": query, "project": project, "limit": limit,
         "include_img": include_img,
+        "since": range.0.map(|d| d.to_rfc3339()), "until": range.1.map(|d| d.to_rfc3339()),
     });
     writeln!(writer, "{}", req).ok()?;
     writer.flush().ok()?;
@@ -4331,7 +4589,7 @@ fn try_daemon(mode: &str, query: &str, project: Option<&str>, limit: usize, incl
 }
 
 #[cfg(all(feature = "pg-backend", not(unix)))]
-fn try_daemon(_mode: &str, _query: &str, _project: Option<&str>, _limit: usize, _include_img: bool) -> Option<(Vec<PgRow>, u128)> {
+fn try_daemon(_mode: &str, _query: &str, _project: Option<&str>, _limit: usize, _include_img: bool, _range: DateRange) -> Option<(Vec<PgRow>, u128)> {
     None  // pgsearchd is unix-only; non-unix always falls through to direct connect
 }
 
@@ -4380,7 +4638,7 @@ fn pg_search_dispatch(mode: &str, query: &str, project: Option<&str>, limit: usi
 {
     let total_t0 = std::time::Instant::now();
     if !no_daemon {
-        if let Some((rows, q)) = try_daemon(mode, query, project, limit, include_img) {
+        if let Some((rows, q)) = try_daemon(mode, query, project, limit, include_img, (None, None)) {
             let total = total_t0.elapsed().as_millis();
             return Ok((rows, total.saturating_sub(q), q, "daemon"));
         }
@@ -4456,7 +4714,14 @@ ALTER TABLE msg_distilled FORCE ROW LEVEL SECURITY;
 #[cfg(feature = "pg-backend")]
 fn cmd_distill_init() -> Result<()> {
     let mut pg = pg_connect()?;
-    pg.batch_execute(MSG_DISTILLED_DDL)?;
+    // Same rule: the DDL locks msg_distilled even when nothing is missing, and it killed
+    // an online index build on 2026-12-31. Any one of the indexes missing = run it all.
+    let ready: bool = pg.query_one(
+        "SELECT to_regclass('msg_distilled_orig') IS NOT NULL AND to_regclass('msg_distilled_tsv') IS NOT NULL
+            AND (to_regclass('msg_distilled_hnsw') IS NOT NULL OR to_regclass('msg_distilled_half_idx') IS NOT NULL)
+            AND COALESCE((SELECT relrowsecurity AND relforcerowsecurity FROM pg_class
+                          WHERE oid = to_regclass('msg_distilled')), false)", &[])?.get(0);
+    if !ready { pg.batch_execute(MSG_DISTILLED_DDL)?; }
     let exists: bool = pg.query_one(
         "SELECT EXISTS(SELECT 1 FROM pg_policies WHERE tablename='msg_distilled' AND policyname='rbac_hier')",
         &[])?.get(0);
@@ -4703,8 +4968,9 @@ fn pg_distill_orient(client: &mut postgres::Client, http: &reqwest::blocking::Cl
     let emb = embed_pg_query(http, query)?;
     let lit = vec_literal(&emb);
     let proj_like: Option<String> = project.map(|p| format!("%{}%", p));
-    let over_fetch = ((limit * 20).max(100)) as i64;
-    let ef = std::cmp::max(over_fetch as i32, 100);
+    let over_fetch = hnsw_candidates(limit);
+    let near = nearest(client, "msg_distilled_half_idx", "d.summary_embedding", &lit);
+    let ef = over_fetch.clamp(100, HNSW_EF_MAX);
     client.execute(&format!("SET hnsw.ef_search = {ef}"), &[]).ok();
     // Control arm for the 2026-10-27 measurement: 71% of distilled rows are tool
     // calls / tool output. Before the distiller stops producing them, this shows
@@ -4712,10 +4978,10 @@ fn pg_distill_orient(client: &mut postgres::Client, http: &reqwest::blocking::Cl
     let tool_clause = orient_tool_clause();
     let sql = format!(
         "WITH knn AS MATERIALIZED (
-             SELECT d.original_id, d.summary_embedding <=> '{lit}'::vector AS dist
+             SELECT d.original_id, {near} AS dist
              FROM msg_distilled d
              WHERE d.summary_embedding IS NOT NULL
-             ORDER BY d.summary_embedding <=> '{lit}'::vector
+             ORDER BY {near}
              LIMIT $2
          )
          SELECT m.id, m.ts, m.project, m.session_id, m.role, m.tool_name, m.content, knn.dist
@@ -4779,12 +5045,16 @@ fn osearch_ranked(pg: &mut postgres::Client, http: &reqwest::blocking::Client,
     // contend for the same uplink. Warm is what the hook actually hits.
     let (pin, recall, orient, episode) = std::thread::scope(|sc| {
         let h_pin = sc.spawn(|| {
-            if let Some((rows, _)) = try_daemon("fts", query, project, pool, include_img) { return rows; }
+            // CRS_PIN_STRICT=1 is the control arm: every word must match, as before.
+            let strict = std::env::var("CRS_PIN_STRICT").is_ok_and(|v| v == "1");
+            let mode = if strict { "fts" } else { "pin" };
+            if let Some((rows, _)) = try_daemon(mode, query, project, pool, include_img, (since, until)) { return rows; }
             let Ok(mut c) = pg_connect() else { return Vec::new() };
-            pg_fts(&mut c, query, project, pool, include_img, since, until).unwrap_or_default()
+            if strict { pg_fts(&mut c, query, project, pool, include_img, since, until) }
+            else { pg_pin(&mut c, query, project, pool, include_img, since, until) }.unwrap_or_default()
         });
         let h_recall = sc.spawn(|| {
-            if let Some((rows, _)) = try_daemon("vec", query, project, pool, include_img) { return rows; }
+            if let Some((rows, _)) = try_daemon("vec", query, project, pool, include_img, (since, until)) { return rows; }
             let (Ok(mut c), Ok(h)) = (pg_connect(), http_client()) else { return Vec::new() };
             pg_vec(&mut c, &h, query, project, pool, include_img, since, until).unwrap_or_default()
         });
@@ -4795,7 +5065,7 @@ fn osearch_ranked(pg: &mut postgres::Client, http: &reqwest::blocking::Client,
             // The daemon is a separate process and does not see CRS_ORIENT_NO_TOOLS,
             // so the control arm must take the direct path or it measures nothing.
             if !orient_no_tools() {
-                if let Some((rows, _)) = try_daemon("orient", query, project, pool, include_img) { return rows; }
+                if let Some((rows, _)) = try_daemon("orient", query, project, pool, include_img, (None, None)) { return rows; }
             }
             let (Ok(mut c), Ok(h)) = (pg_connect(), http_client()) else { return Vec::new() };
             match pg_distill_orient(&mut c, &h, query, project, pool) {
@@ -4815,6 +5085,12 @@ fn osearch_ranked(pg: &mut postgres::Client, http: &reqwest::blocking::Client,
          h_orient.join().unwrap_or_default(),
          h_episode.join().unwrap_or_default())
     });
+
+    // orient and episode search without a date, so drop what falls outside it here.
+    let in_range = |r: &PgRow| since.is_none_or(|s| r.ts.is_some_and(|t| t >= s))
+        && until.is_none_or(|u| r.ts.is_some_and(|t| t <= u));
+    let orient: Vec<PgRow> = orient.into_iter().filter(|r| in_range(r)).collect();
+    let episode: Vec<PgRow> = episode.into_iter().filter(|r| in_range(r)).collect();
 
     // Adaptive weighted RRF — cheap query routing without a classifier:
     //   • Natural-language query (has ? / ？, or long) → recall (semantic) 2× weight.
@@ -4941,11 +5217,20 @@ fn parse_n_days(s: &str) -> Option<i64> {
 // identical to pre-self-query for plain queries.
 #[cfg(feature = "pg-backend")]
 fn extract_filters(query: &str) -> (String, Option<chrono::DateTime<Utc>>, Option<chrono::DateTime<Utc>>, Option<String>) {
-    use chrono::{Datelike, Duration, TimeZone};
-    let now = Utc::now();
-    let mid = |y: i32, m: u32, d: u32| Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).single();
-    let day_start = |d: chrono::DateTime<Utc>| mid(d.year(), d.month(), d.day()).unwrap_or(d);
+    extract_filters_at(query, chrono::Local::now())
+}
+
+/// "Yesterday" is the asker's yesterday, so days start at LOCAL midnight (UTC midnight
+/// is 08:00 in Taipei — it cut every morning out of "今天").
+#[cfg(feature = "pg-backend")]
+fn extract_filters_at<Tz: chrono::TimeZone>(query: &str, now: chrono::DateTime<Tz>) -> (String, Option<chrono::DateTime<Utc>>, Option<chrono::DateTime<Utc>>, Option<String>) {
+    use chrono::{Datelike, Duration};
+    let tz = now.timezone();
+    let mid = |y: i32, m: u32, d: u32| tz.with_ymd_and_hms(y, m, d, 0, 0, 0).earliest().map(|t| t.with_timezone(&Utc));
+    let day_start = |d: chrono::DateTime<Tz>| mid(d.year(), d.month(), d.day()).unwrap_or_else(|| d.with_timezone(&Utc));
     let month_range = |y: i32, m: u32| {
+        // A month that has not started yet means last year's: "12月" asked in January.
+        let y = if y == now.year() && m > now.month() { y - 1 } else { y };
         let s = mid(y, m, 1);
         let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
         (s, mid(ny, nm, 1).map(|x| x - Duration::seconds(1)))
@@ -4964,7 +5249,11 @@ fn extract_filters(query: &str) -> (String, Option<chrono::DateTime<Utc>>, Optio
     if since.is_none() {
         let en: [(&str, u32); 12] = [("january",1),("february",2),("march",3),("april",4),("may",5),("june",6),("july",7),("august",8),("september",9),("october",10),("november",11),("december",12)];
         let low = cleaned.to_lowercase();
-        for (name, m) in en { if contains_token(&low, name) { let (s,e)=month_range(now.year(),m); since=s; until=e; cleaned=strip_token(&cleaned,name); break; } }
+        for (name, m) in en {
+            // "may" and "march" are ordinary words; only "in May" / "last March" is a date.
+            let ordinary = matches!(name, "may" | "march")
+                && !["in", "last", "since", "during"].iter().any(|p| contains_token(&low, &format!("{p} {name}")));
+            if !ordinary && contains_token(&low, name) { let (s,e)=month_range(now.year(),m); since=s; until=e; cleaned=strip_token(&cleaned,name); break; } }
     }
 
     // relative windows (only if no absolute month matched)
@@ -4986,25 +5275,25 @@ fn extract_filters(query: &str) -> (String, Option<chrono::DateTime<Utc>>, Optio
             else if *sd == -101 { since = mid(now.year(), now.month(), 1); until = None; }
             else if *sd == -102 { // 上週 = previous calendar week (Mon 00:00 .. Sun 23:59:59)
                 let dow = now.weekday().num_days_from_monday() as i64;
-                let this_mon = day_start(now - Duration::days(dow));
+                let this_mon = day_start(now.clone() - Duration::days(dow));
                 since = Some(this_mon - Duration::days(7));
                 until = Some(this_mon - Duration::seconds(1));
             }
             else if *sd == -103 { // 這週 = this calendar week (Mon 00:00 .. now)
                 let dow = now.weekday().num_days_from_monday() as i64;
-                since = Some(day_start(now - Duration::days(dow)));
+                since = Some(day_start(now.clone() - Duration::days(dow)));
                 until = None;
             }
             else {
-                since = Some(day_start(now - Duration::days(*sd)));
-                until = if *ud < 0 { None } else { Some(day_start(now - Duration::days(*ud)) + Duration::days(1) - Duration::seconds(1)) };
+                since = Some(day_start(now.clone() - Duration::days(*sd)));
+                until = if *ud < 0 { None } else { Some(day_start(now.clone() - Duration::days(*ud)) + Duration::days(1) - Duration::seconds(1)) };
             }
             for p in *phrases { if p.chars().all(|c| c.is_ascii()) { cleaned = strip_token(&cleaned, p); } else { cleaned = cleaned.replace(p, " "); } }
             break;
         }
     }
     // explicit "近N天 / N days"
-    if since.is_none() { if let Some(n) = parse_n_days(&cleaned) { since = Some(day_start(now - Duration::days(n))); } }
+    if since.is_none() { if let Some(n) = parse_n_days(&cleaned) { since = Some(day_start(now.clone() - Duration::days(n))); } }
 
     // project slug (whole-token)
     let mut project: Option<String> = None;
@@ -5034,8 +5323,8 @@ fn cmd_osearch(query: &str, project: Option<&str>, limit: usize, no_img: bool, w
     // byte-identical to today (no note, no cleaned-query change, no filter unless typed).
     if auto_fired {
         eprintln!("# self-query: q='{}' since={:?} until={:?} project={:?}", text,
-            eff_since.map(|d| d.format("%Y-%m-%d").to_string()),
-            eff_until.map(|d| d.format("%Y-%m-%d").to_string()), eff_project);
+            eff_since.map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string()),
+            eff_until.map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string()), eff_project);
     }
 
     let mut pg = pg_connect()?;
@@ -5057,7 +5346,12 @@ fn cmd_osearch(query: &str, project: Option<&str>, limit: usize, no_img: bool, w
         });
         // --for-prompt drops rows after ranking, so over-fetch to still fill `limit`.
         let fetch = if for_prompt { limit * 3 } else { limit };
-        let r = osearch_ranked(&mut pg, &http, text, eff_project.as_deref(), fetch, include_img, eff_since, eff_until);
+        let mut r = osearch_ranked(&mut pg, &http, text, eff_project.as_deref(), fetch, include_img, eff_since, eff_until);
+        // A date we guessed must not hide the answer. An explicit --since is obeyed.
+        if r.ranked.is_empty() && since_hours.is_none() && (eff_since.is_some() || eff_until.is_some()) {
+            eprintln!("# nothing in that date range — searching all dates instead");
+            r = osearch_ranked(&mut pg, &http, query, eff_project.as_deref(), fetch, include_img, None, None);
+        }
         (r, sk.join().unwrap_or_default())
     });
     let mut r = r;
@@ -5170,9 +5464,17 @@ fn importance_of(role: &str, tool_name: Option<&str>, content: &str) -> i16 {
 #[cfg(feature = "pg-backend")]
 fn cmd_importance_backfill(limit: usize, project_prefix: Option<String>) -> Result<()> {
     let mut pg = pg_connect()?;
-    pg.batch_execute("ALTER TABLE msg ADD COLUMN IF NOT EXISTS importance SMALLINT")?;
-    pg.batch_execute(
-        "CREATE INDEX IF NOT EXISTS msg_importance_null ON msg(id) WHERE importance IS NULL")?;
+    // Look before altering: `IF NOT EXISTS` still takes the table lock first. This runs
+    // every 15 minutes, so each run made every search queue behind any slow statement
+    // on msg, and would have deadlocked with an online index build (2026-12-31).
+    let ready: bool = pg.query_one(
+        "SELECT to_regclass('msg_importance_null') IS NOT NULL AND EXISTS (SELECT 1 FROM pg_attribute
+           WHERE attrelid = 'msg'::regclass AND attname = 'importance' AND NOT attisdropped)", &[])?.get(0);
+    if !ready {
+        pg.batch_execute("ALTER TABLE msg ADD COLUMN IF NOT EXISTS importance SMALLINT")?;
+        pg.batch_execute(
+            "CREATE INDEX IF NOT EXISTS msg_importance_null ON msg(id) WHERE importance IS NULL")?;
+    }
 
     let prefix_clause = match &project_prefix {
         Some(_) => " AND project LIKE $1",
@@ -6515,5 +6817,81 @@ mod prompt_context_tests {
             row("assistant", "結論"),
         ], "q", 5);
         assert_eq!(contents(&out), vec!["結論", "[TOOL_USE Bash] fg api"]);
+    }
+}
+
+#[cfg(all(test, feature = "pg-backend"))]
+mod search_query_tests {
+    use super::*;
+
+    fn at(s: &str) -> chrono::DateTime<chrono::FixedOffset> { chrono::DateTime::parse_from_rfc3339(s).unwrap() }
+    fn range(q: &str, now: &str) -> (Option<String>, Option<String>) {
+        let (_, s, u, _) = extract_filters_at(q, at(now));
+        let f = |d: Option<chrono::DateTime<Utc>>| d.map(|d| d.format("%Y-%m-%dT%H:%M:%S").to_string());
+        (f(s), f(u))
+    }
+
+    #[test]
+    fn plain_words_keep_the_plain_path() {
+        for q in ["ACME 印表機", "\"10.0.0.34\"", "order or receipt", "and so on"] {
+            assert!(parse_fts_bool(q).is_none(), "{q}");
+        }
+    }
+
+    #[test]
+    fn operators_become_tsquery_operators() {
+        let b = parse_fts_bool("my_share AND (guest OR \"net use\")").unwrap();
+        assert_eq!(b.leaves, ["my_share", "guest", "net use"]);
+        assert_eq!(b.template.replace("plainto_tsquery('@CFG@', ($1::text[])", "L("), "(L([1]) && (L([2]) || L([3])))");
+        let b = parse_fts_bool("a b OR c").unwrap();
+        assert_eq!(b.template.matches("&&").count(), 1);
+        assert!(parse_fts_bool("ACME NOT Mac").unwrap().has_not);
+    }
+
+    #[test]
+    fn broken_or_exclude_only_queries_fall_back() {
+        for q in ["NOT x", "a OR", "OR a", "(a OR b", "a OR b)", "a OR NOT b", "()  AND a"] {
+            assert!(parse_fts_bool(q).is_none(), "{q}");
+        }
+    }
+
+    #[test]
+    fn user_text_never_reaches_the_sql() {
+        let b = parse_fts_bool("x'); DROP TABLE msg;-- OR y").unwrap_or(FtsBool { leaves: vec![], template: String::new(), has_not: false });
+        assert!(!b.template.contains("DROP"));
+    }
+
+    #[test]
+    fn small_index_is_used_only_where_it_exists() {
+        assert_eq!(nearest_sql(true, "embedding", "[1]"), "(embedding::halfvec(1024)) <=> '[1]'::halfvec(1024)");
+        assert_eq!(nearest_sql(false, "d.x", "[1]"), "d.x <=> '[1]'::vector");
+        assert_eq!((hnsw_candidates(1), hnsw_candidates(30), hnsw_candidates(90)), (100, 600, 600));
+    }
+
+    #[test]
+    fn a_lexeme_cannot_break_out_of_its_quotes() {
+        assert_eq!(tsquery_literal("10.0.0.22"), "'10.0.0.22'");
+        assert_eq!(tsquery_literal(r"a' | b\"), r"'a'' | b\\'");
+    }
+
+    #[test]
+    fn yesterday_is_the_local_yesterday() {
+        assert_eq!(range("昨天 印表機", "2026-12-31T10:00:00+08:00"),
+            (Some("2026-12-29T16:00:00".into()), Some("2026-12-30T15:59:59".into())));
+        // 07:00 in Taipei is still the previous day in UTC.
+        assert_eq!(range("今天 印表機", "2026-12-31T07:00:00+08:00"), (Some("2026-12-30T16:00:00".into()), None));
+    }
+
+    #[test]
+    fn a_month_ahead_of_now_is_last_years() {
+        assert_eq!(range("12月 路由器", "2027-01-01T09:00:00+08:00").0, Some("2026-11-30T16:00:00".into()));
+        assert_eq!(range("上個月 路由器", "2027-01-01T09:00:00+08:00").0, Some("2026-11-30T16:00:00".into()));
+        assert_eq!(range("5月 印表機", "2026-12-31T09:00:00+08:00").0, Some("2026-04-30T16:00:00".into()));
+    }
+
+    #[test]
+    fn may_the_verb_is_not_a_month() {
+        assert_eq!(range("why may this fail", "2026-12-31T09:00:00+08:00"), (None, None));
+        assert!(range("what failed in may", "2026-12-31T09:00:00+08:00").0.is_some());
     }
 }

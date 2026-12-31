@@ -40,6 +40,10 @@ $sid    = [string]$payload.session_id
 if (-not $prompt) { exit 0 }
 if ($prompt.Length -lt 4) { exit 0 }
 
+# "Background task finished" notices arrive through the same event as typed prompts;
+# searching for one only finds older notices (2026-12-30: 13 of 21 lookups, none useful).
+if ($prompt.StartsWith('<task-notification>')) { exit 0 }
+
 # Archive trigger — 4 categories merged:
 #   identity (.45 / 工號 / MAC / hostname / 是誰 / 誰的)
 #   history  (上次 / 之前 / 歷史 / 曾經 / 以前 / 當初 / 先前 / 昨天 / 早上 / 前幾天)
