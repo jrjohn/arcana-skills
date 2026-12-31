@@ -4000,11 +4000,15 @@ fn pg_fts(client: &mut postgres::Client, query: &str, project: Option<&str>, lim
 #[cfg(feature = "pg-backend")]
 const HNSW_EF_MAX: i64 = 1000;
 
-/// How many nearest rows an undated search looks at. 600 is what the 37-incident
-/// evaluation runs with; more only means more random disk reads.
+/// How many nearest rows a search looks at. Undated: 100. On the 37 labelled questions 40,
+/// 100 and 600 all found the answer 31 times, MRR 0.635 / 0.635 / 0.608, and every extra
+/// row is a random disk read (median search 8.9s at 600 to 1000, 2026-12-31). Dated: more,
+/// because rows outside the range are dropped afterwards.
+/// `CRS_HNSW_CANDIDATES` overrides both, for measuring.
 #[cfg(feature = "pg-backend")]
-fn hnsw_candidates(limit: usize) -> i64 {
-    (limit as i64 * 20).clamp(100, 600)
+fn hnsw_candidates(dated: bool) -> i64 {
+    std::env::var("CRS_HNSW_CANDIDATES").ok().and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(if dated { 400 } else { 100 }).clamp(40, HNSW_EF_MAX)
 }
 
 /// SQL for "distance from `column` to the query". Uses the 16-bit (`halfvec`) index when
@@ -4057,8 +4061,7 @@ fn pg_vec(client: &mut postgres::Client, http: &reqwest::blocking::Client, query
     let lit = vec_literal(&emb);
     let proj_like: Option<String> = project.map(|p| format!("%{}%", p));
     let dated = since.is_some() || until.is_some();
-    // Dates are filtered after the walk, so a dated search looks at the widest list.
-    let over_fetch = if dated { HNSW_EF_MAX } else { hnsw_candidates(limit) };
+    let over_fetch = hnsw_candidates(dated);
     let near = nearest(client, "msg_emb_half_idx", "embedding", &lit);
     // ef_search: pgvector HNSW. Raise so HNSW returns up to over_fetch rows
     // (default 40 caps how many candidates the index walk surfaces). Plain
@@ -4066,7 +4069,7 @@ fn pg_vec(client: &mut postgres::Client, http: &reqwest::blocking::Client, query
     // connection but every vsearch resets to the same value, so no leak.
     let ef = over_fetch.clamp(100, HNSW_EF_MAX);
     client.execute(&format!("SET hnsw.ef_search = {ef}"), &[]).ok();
-    // Dates: take the nearest HNSW_EF_MAX rows, then keep the ones in range. The former
+    // Dates: take the nearest `over_fetch` rows, then keep the ones in range. The former
     // iterative scan (up to 20,000 rows, each a random read) ran past the 12s hook limit
     // on a busy host as soon as dates really reached this query (2026-12-31). A narrow
     // range can return fewer rows here; the pin leg applies the date inside its index
@@ -4349,7 +4352,7 @@ fn handle_client(
         // osearch's orient leg. Added 2026-07-30 so all three legs share the pool:
         // without it the orient leg had no daemon path and opened a direct TLS
         // connection every time (connect 613ms direct against 2ms via the socket).
-        "orient" => pg_distill_orient(&mut *conn, &http, query, project, limit)?,
+        "orient" => pg_distill_orient(&mut *conn, &http, query, project, limit, since.is_some() || until.is_some())?,
         _ => pg_fts(&mut *conn, query, project, limit, include_img, since, until)?,
     };
     let query_ms = t0.elapsed().as_millis();
@@ -4964,11 +4967,11 @@ fn orient_tool_clause() -> &'static str {
 }
 
 #[cfg(feature = "pg-backend")]
-fn pg_distill_orient(client: &mut postgres::Client, http: &reqwest::blocking::Client, query: &str, project: Option<&str>, limit: usize) -> Result<Vec<PgRow>> {
+fn pg_distill_orient(client: &mut postgres::Client, http: &reqwest::blocking::Client, query: &str, project: Option<&str>, limit: usize, dated: bool) -> Result<Vec<PgRow>> {
     let emb = embed_pg_query(http, query)?;
     let lit = vec_literal(&emb);
     let proj_like: Option<String> = project.map(|p| format!("%{}%", p));
-    let over_fetch = hnsw_candidates(limit);
+    let over_fetch = hnsw_candidates(dated);
     let near = nearest(client, "msg_distilled_half_idx", "d.summary_embedding", &lit);
     let ef = over_fetch.clamp(100, HNSW_EF_MAX);
     client.execute(&format!("SET hnsw.ef_search = {ef}"), &[]).ok();
@@ -5065,10 +5068,10 @@ fn osearch_ranked(pg: &mut postgres::Client, http: &reqwest::blocking::Client,
             // The daemon is a separate process and does not see CRS_ORIENT_NO_TOOLS,
             // so the control arm must take the direct path or it measures nothing.
             if !orient_no_tools() {
-                if let Some((rows, _)) = try_daemon("orient", query, project, pool, include_img, (None, None)) { return rows; }
+                if let Some((rows, _)) = try_daemon("orient", query, project, pool, include_img, (since, until)) { return rows; }
             }
             let (Ok(mut c), Ok(h)) = (pg_connect(), http_client()) else { return Vec::new() };
-            match pg_distill_orient(&mut c, &h, query, project, pool) {
+            match pg_distill_orient(&mut c, &h, query, project, pool, since.is_some() || until.is_some()) {
                 Ok(v) => v,
                 Err(e) => { eprintln!("  (orient skipped: {e})"); Vec::new() }
             }
@@ -6865,7 +6868,6 @@ mod search_query_tests {
     fn small_index_is_used_only_where_it_exists() {
         assert_eq!(nearest_sql(true, "embedding", "[1]"), "(embedding::halfvec(1024)) <=> '[1]'::halfvec(1024)");
         assert_eq!(nearest_sql(false, "d.x", "[1]"), "d.x <=> '[1]'::vector");
-        assert_eq!((hnsw_candidates(1), hnsw_candidates(30), hnsw_candidates(90)), (100, 600, 600));
     }
 
     #[test]
