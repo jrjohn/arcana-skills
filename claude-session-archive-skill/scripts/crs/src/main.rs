@@ -184,6 +184,16 @@ enum Cmd {
         #[arg(long, default_value = "all")]
         visibility: String,
     },
+    /// Set the short questions a published skill answers; osearch compares each one
+    /// with what was asked. Replaces the skill's previous set. (pg-backend)
+    #[cfg(feature = "pg-backend")]
+    SkillPhrases {
+        /// Published skill name
+        name: String,
+        /// One question per argument, worded the way people ask it
+        #[arg(required = true)]
+        phrases: Vec<String>,
+    },
     /// Fetch published skills into ~/.claude/skill-library (sha-gated: unchanged
     /// skills are not re-downloaded). Never writes into ~/.claude/skills. (pg-backend)
     #[cfg(feature = "pg-backend")]
@@ -5654,6 +5664,14 @@ CREATE TABLE IF NOT EXISTS skill_asset (
   owner      TEXT NOT NULL DEFAULT current_user,
   PRIMARY KEY (skill_name, path)
 );
+
+CREATE TABLE IF NOT EXISTS skill_phrase (
+  skill_name TEXT NOT NULL REFERENCES skill_registry(name) ON DELETE CASCADE,
+  phrase     TEXT NOT NULL,
+  embedding  vector(1024) NOT NULL,
+  owner      TEXT NOT NULL DEFAULT current_user,
+  PRIMARY KEY (skill_name, phrase)
+);
 ";
 
 #[cfg(feature = "pg-backend")]
@@ -5795,6 +5813,28 @@ fn cmd_skill_publish(dir: &str, visibility: &str) -> Result<()> {
     println!("published {name}");
     println!("  knowledge : {} files, {} KB (sha {})", knowledge.len(), payload.len() / 1024, &sha[..12]);
     println!("  assets    : {} uploaded, {} unchanged (of {})", sent, skipped, assets.len());
+    Ok(())
+}
+
+#[cfg(feature = "pg-backend")]
+fn cmd_skill_phrases(name: &str, phrases: &[String]) -> Result<()> {
+    let http = http_client()?;
+    let embs: Vec<Vec<f32>> = phrases.iter().map(|p| embed_text(&http, p)).collect::<Result<_>>()?;
+    let mut pg = pg_connect()?;
+    pg.batch_execute(SKILL_REGISTRY_DDL)?;
+    if pg.query_opt("SELECT 1 FROM skill_registry WHERE name = $1", &[&name])?.is_none() {
+        return Err(anyhow!("{name} is not published yet (run: crs skill-publish <dir>)"));
+    }
+    let mut tx = pg.transaction()?;
+    tx.execute("DELETE FROM skill_phrase WHERE skill_name = $1", &[&name])?;
+    for (phrase, emb) in phrases.iter().zip(&embs) {
+        let sql = format!(
+            "INSERT INTO skill_phrase (skill_name, phrase, embedding) VALUES ($1, $2, '{}'::vector) \
+             ON CONFLICT DO NOTHING", vec_literal(emb));
+        tx.execute(&sql, &[&name, phrase])?;
+    }
+    tx.commit()?;
+    println!("{name}: {} phrases", phrases.len());
     Ok(())
 }
 
@@ -6146,14 +6186,13 @@ fn cmd_skill_suggest(min_count: usize, min_days: usize, radius: f64, covered: f6
     Ok(())
 }
 
-/// How close a published skill must be to the question before osearch names it.
-/// Was 0.62, which let one release-document skill answer questions about Redis and
-/// phones: 2,702 of 2,708 past hints passed it. Measured 2026-12-31 with bge-m3 on 14
-/// questions that skill does answer and 20 it does not: 0.40 keeps 9 of the 14 and
-/// 1 of the 20, and would have let through 59 of the 2,708. A miss is cheap — the
+/// How close a skill must be to the question before osearch names it. Was 0.62,
+/// which named the only published skill on nearly every query. Measured 2026-12-31
+/// with bge-m3, three skills and their phrases: at 0.36, 9 of 16 new questions find
+/// their skill, and 5 of 480 real user messages get a hint. A miss is cheap — the
 /// skill is still in the agent's own list — a wrong hint is read on every prompt.
 #[cfg(feature = "pg-backend")]
-const SKILL_HINT_MAX_DIST: f64 = 0.40;
+const SKILL_HINT_MAX_DIST: f64 = 0.36;
 
 #[cfg(feature = "pg-backend")]
 fn skill_is_close(dist: f64) -> bool {
@@ -6162,19 +6201,29 @@ fn skill_is_close(dist: f64) -> bool {
 
 /// osearch's skill leg: nearest published SOPs for the query. Returned as
 /// (name, description, distance) — printed as a pointer, never auto-executed.
+/// A skill is as close as its closest phrase: one vector for a long description
+/// averages all its topics and ends up near none of them.
 #[cfg(feature = "pg-backend")]
 fn skill_leg(client: &mut postgres::Client, emb: &[f32], limit: usize)
     -> Vec<(String, String, f64)>
 {
     let lit = vec_literal(emb);
-    let sql = format!(
+    let by_phrase = format!(
+        "SELECT r.name, r.description, \
+                LEAST(r.description_embedding <=> '{lit}'::vector, \
+                      (SELECT min(p.embedding <=> '{lit}'::vector) FROM skill_phrase p \
+                       WHERE p.skill_name = r.name)) AS dist \
+         FROM skill_registry r WHERE r.description_embedding IS NOT NULL \
+         ORDER BY dist LIMIT $1");
+    // A database that has no skill_phrase yet still answers from the descriptions.
+    let by_description = format!(
         "SELECT name, description, description_embedding <=> '{lit}'::vector AS dist \
          FROM skill_registry WHERE description_embedding IS NOT NULL \
-         ORDER BY description_embedding <=> '{lit}'::vector LIMIT $1");
-    match client.query(&sql, &[&(limit as i64)]) {
-        Ok(rows) => rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect(),
-        Err(_) => Vec::new(),   // table not created yet — absence is not an error
-    }
+         ORDER BY dist LIMIT $1");
+    client.query(&by_phrase, &[&(limit as i64)])
+        .or_else(|_| client.query(&by_description, &[&(limit as i64)]))
+        .map(|rows| rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect())
+        .unwrap_or_default()   // table not created yet — absence is not an error
 }
 
 // ─────────────────────────── osearch-eval (Phase 0 baseline) ───────────────────────────
@@ -6786,6 +6835,7 @@ fn main() -> Result<()> {
         Cmd::ImportanceBackfill { limit, project_prefix } => cmd_importance_backfill(limit, project_prefix, true),
         Cmd::SkillInit => cmd_skill_init(),
         Cmd::SkillPublish { dir, visibility } => cmd_skill_publish(&dir, &visibility),
+        Cmd::SkillPhrases { name, phrases } => cmd_skill_phrases(&name, &phrases),
         Cmd::SkillSync { name } => cmd_skill_sync(name),
         Cmd::SkillGet { name, asset } => cmd_skill_get(&name, &asset),
         Cmd::SkillList => cmd_skill_list(),

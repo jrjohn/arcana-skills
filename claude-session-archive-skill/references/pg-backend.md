@@ -278,12 +278,13 @@ CREATE TABLE skill_asset (            -- large / binary files, fetched on demand
 );
 -- Usage:
 --   crs skill-publish ~/.claude/skills/<name>     # git → PG
+--   crs skill-phrases <name> "<question>" …       # what people ask; osearch matches the closest
 --   crs skill-sync [name]                         # PG → ~/.claude/skill-library (sha-gated)
 --   crs skill-get <name> --asset templates/x.docx # one large file, on demand
 -- skill-sync writes to ~/.claude/skill-library, deliberately NOT ~/.claude/skills:
 -- a synced skill must not silently rejoin the always-loaded description list
 -- (14,528 chars for 35 skills) that publishing to PG exists to relieve. osearch
--- prints a `📌 現成 SOP` pointer when a skill is within distance 0.40 — a pointer
+-- prints a `📌 現成 SOP` pointer when a skill (or one of its phrases) is within distance 0.36 — a pointer
 -- only; nothing is fetched or executed automatically, and sha256 is verified on
 -- every fetch with `..`/absolute paths refused.
 
