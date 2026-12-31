@@ -4027,6 +4027,8 @@ fn nearest(client: &mut postgres::Client, index: &'static str, column: &str, lit
             Err(_) => false,
         }
     });
+    // Control arm for measuring the 16-bit index against the full one.
+    let half = half && std::env::var("CRS_FULL_INDEX").is_err();
     nearest_sql(half, column, lit)
 }
 
