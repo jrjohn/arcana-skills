@@ -337,14 +337,16 @@ Found by replaying one day of real searches (6 manual + 21 automatic):
 - **Background-task notices no longer trigger a lookup** (13 of the 21, none useful).
 - Chinese `csearch` is about 3x faster: parallel workers cost ~1.2s each to start on
   a database with pg_jieba, for lookups that take milliseconds.
-- **Smaller vector index, used when present.** `msg_emb_half_idx` / `msg_distilled_half_idx`
-  (`halfvec`, about a third of the size) keep the graph in memory as the archive grows.
+- **Smaller vector index, used when present.** `msg_emb_dedup_idx` / `msg_distilled_dedup_idx`
+  (`halfvec`, at most 10 copies of one text, about a third of the size) keep the graph in
+  memory as the archive grows. Identical texts had cut parts of the old graph off.
   Build steps in references/pg-backend.md; instances without them keep the old plan.
 - `importance-backfill` and `distill-init` look before running DDL. `IF NOT EXISTS` locks
   the table even when there is nothing to do, every 15 minutes.
 - `hnsw.ef_search` is capped at pgvector's limit of 1000; asking for 1800 failed silently.
 
-37 labelled incidents, k=10: success 0.838 → 0.838, MRR 0.593 → 0.608.
+37 labelled incidents, k=10: success 0.838 → 0.838, MRR 0.593 → 0.622.
+Dated questions: 6.1s → 2.9s on average.
 Restart `pgsearchd` after upgrading: an old daemon ignores the date.
 
 ### v1.35.0 — every uploaded row records which Claude account sent it

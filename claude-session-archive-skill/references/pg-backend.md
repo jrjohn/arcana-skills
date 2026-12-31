@@ -533,25 +533,52 @@ Env: `CRS_EPISODE_MODEL` (default `sonnet`), `CRS_EPISODE_MAX_OUTPUT` (output-to
 `claude -p` is run in an empty temp directory with `--no-session-persistence` and `--setting-sources project`: no user hooks, no tools, and no transcript — otherwise the extraction itself would be archived and become next night's input.
 A failed call (`is_error`, timeout, non-JSON) leaves `seq_done` untouched; the session is retried the next night.
 
-## Smaller vector indexes (`halfvec`, v1.36.0)
+## Smaller vector indexes (`halfvec`, capped copies, v1.36.0)
 
 An HNSW search jumps to about a thousand scattered pages. Once the index no longer fits in
 memory those jumps hit the disk (measured: 40% of `msg_distilled_hnsw` page reads missed
-shared buffers). Storing 16-bit numbers makes the index about a third of the size; on 6,000
-real embeddings recall@10 against exact search was 0.98 instead of 1.00.
+shared buffers). Two changes shrink it to about a third: 16-bit numbers, and at most 10
+copies of one text.
+
+**Why cap copies.** 13% of embedded rows repeated an earlier text, one of them 7,282 times
+("no output", "ok"). Identical vectors link only to each other, so parts of the graph become
+unreachable at any `ef_search` (pgvector issue #1094). In a test with 80 heavily repeated
+texts and 317 queries, the nearest text was missed 34 times with every copy indexed, 19 with
+`m=24, ef_construction=200`, and 0 with at most 10 copies. No row is deleted; word search
+still finds every copy.
 
 ```sql
 SET statement_timeout = 0; SET deadlock_timeout = '1h';   -- lose no build to a short DDL
 SET maintenance_work_mem = '2GB'; SET max_parallel_maintenance_workers = 1;
-CREATE INDEX CONCURRENTLY msg_distilled_half_idx ON msg_distilled
-  USING hnsw ((summary_embedding::halfvec(1024)) halfvec_cosine_ops);
-CREATE INDEX CONCURRENTLY msg_emb_half_idx ON msg
-  USING hnsw ((embedding::halfvec(1024)) halfvec_cosine_ops);
+ALTER TABLE msg ADD COLUMN emb_dup boolean;               -- set lock_timeout, retry
+-- mark copies 11 and up, 1,000 ids per transaction:
+--   row_number() OVER (PARTITION BY md5(content) ORDER BY id) > 10, embedding IS NOT NULL
+CREATE INDEX CONCURRENTLY msg_emb_text_idx ON msg (md5(content))
+  WHERE embedding IS NOT NULL AND emb_dup IS NOT TRUE;    -- the trigger's lookup
+CREATE FUNCTION msg_cap_copies() RETURNS trigger LANGUAGE plpgsql AS $f$
+BEGIN
+  IF NEW.embedding IS NOT NULL AND NEW.emb_dup IS NOT TRUE AND (SELECT count(*) FROM (
+       SELECT 1 FROM msg WHERE md5(content) = md5(NEW.content) AND embedding IS NOT NULL
+          AND emb_dup IS NOT TRUE AND id <> NEW.id LIMIT 10) c) >= 10 THEN
+    NEW.emb_dup := true;
+  END IF;
+  RETURN NEW;
+END $f$;
+CREATE TRIGGER msg_cap_copies_biu BEFORE INSERT OR UPDATE OF embedding ON msg
+  FOR EACH ROW EXECUTE FUNCTION msg_cap_copies();
+CREATE INDEX CONCURRENTLY msg_emb_dedup_idx ON msg
+  USING hnsw ((embedding::halfvec(1024)) halfvec_cosine_ops) WHERE emb_dup IS NOT TRUE;
 ```
 
+`msg_distilled` gets the same with `distill_text` / `summary_embedding`, the trigger on
+`INSERT OR UPDATE OF summary_embedding, distill_text`, and the index `msg_distilled_dedup_idx`.
+
 - Run it one at a time, on an idle host. A failed build leaves an invalid index: drop it.
+  Marking wakes autovacuum, and the next index build waits for it to finish.
 - Upgrade every client to v1.36.0 first: older ones run table-locking DDL every 15 minutes.
 - Restart `pgsearchd` afterwards: it checks for the index once per process.
+- Measuring: `osearch-eval` asks the running `pgsearchd`. To compare two builds, start each
+  daemon under its own `HOME`, and check `pg_stat_user_indexes.idx_scan` moved.
 - Drop the full-size index only after every client is on v1.36.0; older ones have no other.
 
 ### Two small indexes for the 15-minute jobs
