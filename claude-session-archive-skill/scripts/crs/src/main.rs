@@ -3424,6 +3424,29 @@ fn embed_pg_query(client: &reqwest::blocking::Client, text: &str) -> Result<Vec<
     Ok(v)
 }
 
+/// One question and its vector, computed at most once however many legs ask for it: the
+/// first caller asks Ollama, the others wait for that answer. Until 2026-12-31 one osearch
+/// embedded the same sentence four times.
+#[cfg(feature = "pg-backend")]
+struct QueryVec<'a> { text: &'a str, cell: std::sync::OnceLock<Option<Vec<f32>>> }
+
+#[cfg(feature = "pg-backend")]
+impl<'a> QueryVec<'a> {
+    fn new(text: &'a str) -> Self { Self { text, cell: std::sync::OnceLock::new() } }
+    /// None when Ollama could not answer; the word-search leg still works then.
+    fn vec(&self) -> Option<&[f32]> { self.vec_with(|t| embed_pg_query(&http_client()?, t)) }
+    fn vec_with(&self, embed: impl FnOnce(&str) -> Result<Vec<f32>>) -> Option<&[f32]> {
+        self.cell.get_or_init(|| embed(self.text).map_err(|e| eprintln!("  (embedding failed: {e})")).ok()).as_deref()
+    }
+}
+
+/// A query vector sent over the socket; None unless it is exactly the expected size.
+#[cfg(feature = "pg-backend")]
+fn vec_from_json(v: Option<&serde_json::Value>) -> Option<Vec<f32>> {
+    let v: Vec<f32> = v?.as_array()?.iter().map(|x| x.as_f64().map(|f| f as f32)).collect::<Option<_>>()?;
+    (v.len() == PG_VEC_DIM && v.iter().all(|f| f.is_finite())).then_some(v)
+}
+
 #[cfg(feature = "pg-backend")]
 fn pg_connect() -> Result<postgres::Client> {
     // TLS via native-tls. Server cert must validate against system trust roots
@@ -4061,7 +4084,7 @@ fn nearest_sql(half: bool, column: &str, lit: &str) -> String {
 }
 
 #[cfg(feature = "pg-backend")]
-fn pg_vec(client: &mut postgres::Client, http: &reqwest::blocking::Client, query: &str, project: Option<&str>, limit: usize, include_img: bool,
+fn pg_vec(client: &mut postgres::Client, emb: &[f32], project: Option<&str>, limit: usize, include_img: bool,
           since: Option<chrono::DateTime<Utc>>, until: Option<chrono::DateTime<Utc>>) -> Result<Vec<PgRow>> {
     // HNSW-first plan (MATERIALIZED) — without this, the planner picks Seq Scan
     // when filters are added alongside ORDER BY embedding <=> v, blowing
@@ -4081,8 +4104,7 @@ fn pg_vec(client: &mut postgres::Client, http: &reqwest::blocking::Client, query
     // over-fetch typically yields >50 usable rows. ef_search defaults to 40
     // on pgvector HNSW; we bump it inside the session to actually return up
     // to over_fetch candidates.
-    let emb = embed_pg_query(http, query)?;
-    let lit = vec_literal(&emb);
+    let lit = vec_literal(emb);
     let proj_like: Option<String> = project.map(|p| format!("%{}%", p));
     let dated = since.is_some() || until.is_some();
     let over_fetch = hnsw_candidates(dated);
@@ -4182,7 +4204,7 @@ fn pg_hybrid(client: &mut postgres::Client, http: &reqwest::blocking::Client, qu
     // image_ocr rows already de-emphasized inside pg_vec (dist × 1.10); FTS path
     // relies on ts-DESC + DISTINCT ON dedup for natural de-emphasis.
     let fts = pg_fts(client, query, project, limit * 3, include_img, None, None)?;
-    let vec = pg_vec(client, http, query, project, limit * 3, include_img, None, None)?;
+    let vec = pg_vec(client, &embed_pg_query(http, query)?, project, limit * 3, include_img, None, None)?;
     use std::collections::HashMap;
     type Key = (Option<chrono::DateTime<Utc>>, String, String);
     let key = |r: &PgRow| -> Key { (r.ts, r.role.clone(), r.content.clone()) };
@@ -4367,16 +4389,22 @@ fn handle_client(
         .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok()).map(|d| d.with_timezone(&Utc));
     let (since, until) = (day("since"), day("until"));
 
+    // The asker may already have the query's vector; anything unusable is ignored.
+    let emb = || match vec_from_json(req.get("emb")) {
+        Some(v) => Ok(v),
+        None => embed_pg_query(&http, query),
+    };
+
     let t0 = std::time::Instant::now();
     let mut conn = pool.get()?;
     let rows = match mode {
-        "vec" => pg_vec(&mut *conn, &http, query, project, limit, include_img, since, until)?,
+        "vec" => pg_vec(&mut *conn, &emb()?, project, limit, include_img, since, until)?,
         "pin" => pg_pin(&mut *conn, query, project, limit, include_img, since, until)?,
         "hybrid" => pg_hybrid(&mut *conn, &http, query, project, limit, include_img)?,
         // osearch's orient leg. Added 2026-07-30 so all three legs share the pool:
         // without it the orient leg had no daemon path and opened a direct TLS
         // connection every time (connect 613ms direct against 2ms via the socket).
-        "orient" => pg_distill_orient(&mut *conn, &http, query, project, limit, since.is_some() || until.is_some())?,
+        "orient" => pg_distill_orient(&mut *conn, &emb()?, project, limit, since.is_some() || until.is_some())?,
         _ => pg_fts(&mut *conn, query, project, limit, include_img, since, until)?,
     };
     let query_ms = t0.elapsed().as_millis();
@@ -4592,7 +4620,7 @@ fn cmd_pgsearchd(pool_size: u32) -> Result<()> {
 type DateRange = (Option<chrono::DateTime<Utc>>, Option<chrono::DateTime<Utc>>);
 
 #[cfg(all(feature = "pg-backend", unix))]
-fn try_daemon(mode: &str, query: &str, project: Option<&str>, limit: usize, include_img: bool, range: DateRange) -> Option<(Vec<PgRow>, u128)> {
+fn try_daemon(mode: &str, query: &str, emb: Option<&[f32]>, project: Option<&str>, limit: usize, include_img: bool, range: DateRange) -> Option<(Vec<PgRow>, u128)> {
     use std::io::{BufRead, BufReader, Write};
     let sock_path = pgsearchd_socket_path().ok()?;
     if !sock_path.exists() { return None; }
@@ -4602,7 +4630,7 @@ fn try_daemon(mode: &str, query: &str, project: Option<&str>, limit: usize, incl
     let mut writer = stream;
     let req = serde_json::json!({
         "mode": mode, "query": query, "project": project, "limit": limit,
-        "include_img": include_img,
+        "include_img": include_img, "emb": emb,
         "since": range.0.map(|d| d.to_rfc3339()), "until": range.1.map(|d| d.to_rfc3339()),
     });
     writeln!(writer, "{}", req).ok()?;
@@ -4616,7 +4644,7 @@ fn try_daemon(mode: &str, query: &str, project: Option<&str>, limit: usize, incl
 }
 
 #[cfg(all(feature = "pg-backend", not(unix)))]
-fn try_daemon(_mode: &str, _query: &str, _project: Option<&str>, _limit: usize, _include_img: bool, _range: DateRange) -> Option<(Vec<PgRow>, u128)> {
+fn try_daemon(_mode: &str, _query: &str, _emb: Option<&[f32]>, _project: Option<&str>, _limit: usize, _include_img: bool, _range: DateRange) -> Option<(Vec<PgRow>, u128)> {
     None  // pgsearchd is unix-only; non-unix always falls through to direct connect
 }
 
@@ -4665,7 +4693,7 @@ fn pg_search_dispatch(mode: &str, query: &str, project: Option<&str>, limit: usi
 {
     let total_t0 = std::time::Instant::now();
     if !no_daemon {
-        if let Some((rows, q)) = try_daemon(mode, query, project, limit, include_img, (None, None)) {
+        if let Some((rows, q)) = try_daemon(mode, query, None, project, limit, include_img, (None, None)) {
             let total = total_t0.elapsed().as_millis();
             return Ok((rows, total.saturating_sub(q), q, "daemon"));
         }
@@ -4676,7 +4704,7 @@ fn pg_search_dispatch(mode: &str, query: &str, project: Option<&str>, limit: usi
     let http = http_client()?;
     let t1 = std::time::Instant::now();
     let rows = match mode {
-        "vec" => pg_vec(&mut pg, &http, query, project, limit, include_img, None, None)?,
+        "vec" => pg_vec(&mut pg, &embed_pg_query(&http, query)?, project, limit, include_img, None, None)?,
         "hybrid" => pg_hybrid(&mut pg, &http, query, project, limit, include_img)?,
         _ => pg_fts(&mut pg, query, project, limit, include_img, None, None)?,
     };
@@ -4997,9 +5025,8 @@ fn orient_tool_clause() -> &'static str {
 }
 
 #[cfg(feature = "pg-backend")]
-fn pg_distill_orient(client: &mut postgres::Client, http: &reqwest::blocking::Client, query: &str, project: Option<&str>, limit: usize, dated: bool) -> Result<Vec<PgRow>> {
-    let emb = embed_pg_query(http, query)?;
-    let lit = vec_literal(&emb);
+fn pg_distill_orient(client: &mut postgres::Client, emb: &[f32], project: Option<&str>, limit: usize, dated: bool) -> Result<Vec<PgRow>> {
+    let lit = vec_literal(emb);
     let proj_like: Option<String> = project.map(|p| format!("%{}%", p));
     let over_fetch = hnsw_candidates(dated);
     let (near, only) = nearest(client, "msg_distilled_dedup_idx", "d.summary_embedding", &lit);
@@ -5049,9 +5076,9 @@ struct OsearchResult {
 // (truncated to `limit`) + per-leg counts. Shared by `cmd_osearch` (prints) and
 // `cmd_osearch_eval` (scores) so both walk the identical ranking path.
 #[cfg(feature = "pg-backend")]
-fn osearch_ranked(pg: &mut postgres::Client, http: &reqwest::blocking::Client,
-                  query: &str, project: Option<&str>, limit: usize, include_img: bool,
+fn osearch_ranked(pg: &mut postgres::Client, q: &QueryVec, project: Option<&str>, limit: usize, include_img: bool,
                   since: Option<chrono::DateTime<Utc>>, until: Option<chrono::DateTime<Utc>>) -> OsearchResult {
+    let query = q.text;
     // Over-fetch per leg so RRF has cross-leg material to fuse, then trim to limit.
     let pool = (limit * 3).max(20);
     // The three legs run CONCURRENTLY and preferably through pgsearchd (2026-07-30).
@@ -5081,15 +5108,15 @@ fn osearch_ranked(pg: &mut postgres::Client, http: &reqwest::blocking::Client,
             // CRS_PIN_STRICT=1 is the control arm: every word must match, as before.
             let strict = std::env::var("CRS_PIN_STRICT").is_ok_and(|v| v == "1");
             let mode = if strict { "fts" } else { "pin" };
-            if let Some((rows, _)) = try_daemon(mode, query, project, pool, include_img, (since, until)) { return rows; }
+            if let Some((rows, _)) = try_daemon(mode, query, None, project, pool, include_img, (since, until)) { return rows; }
             let Ok(mut c) = pg_connect() else { return Vec::new() };
             if strict { pg_fts(&mut c, query, project, pool, include_img, since, until) }
             else { pg_pin(&mut c, query, project, pool, include_img, since, until) }.unwrap_or_default()
         });
         let h_recall = sc.spawn(|| {
-            if let Some((rows, _)) = try_daemon("vec", query, project, pool, include_img, (since, until)) { return rows; }
-            let (Ok(mut c), Ok(h)) = (pg_connect(), http_client()) else { return Vec::new() };
-            pg_vec(&mut c, &h, query, project, pool, include_img, since, until).unwrap_or_default()
+            if let Some((rows, _)) = try_daemon("vec", query, q.vec(), project, pool, include_img, (since, until)) { return rows; }
+            let (Some(v), Ok(mut c)) = (q.vec(), pg_connect()) else { return Vec::new() };
+            pg_vec(&mut c, v, project, pool, include_img, since, until).unwrap_or_default()
         });
         // orient: v1 project-only, NO ts — msg_distilled has no ts column; a post-KNN
         // join-filter on msg.ts would collapse (iterative_scan can't help). ADD-only;
@@ -5098,10 +5125,10 @@ fn osearch_ranked(pg: &mut postgres::Client, http: &reqwest::blocking::Client,
             // The daemon is a separate process and does not see CRS_ORIENT_NO_TOOLS,
             // so the control arm must take the direct path or it measures nothing.
             if !orient_no_tools() {
-                if let Some((rows, _)) = try_daemon("orient", query, project, pool, include_img, (since, until)) { return rows; }
+                if let Some((rows, _)) = try_daemon("orient", query, q.vec(), project, pool, include_img, (since, until)) { return rows; }
             }
-            let (Ok(mut c), Ok(h)) = (pg_connect(), http_client()) else { return Vec::new() };
-            match pg_distill_orient(&mut c, &h, query, project, pool, since.is_some() || until.is_some()) {
+            let (Some(v), Ok(mut c)) = (q.vec(), pg_connect()) else { return Vec::new() };
+            match pg_distill_orient(&mut c, v, project, pool, since.is_some() || until.is_some()) {
                 Ok(v) => v,
                 Err(e) => { eprintln!("  (orient skipped: {e})"); Vec::new() }
             }
@@ -5110,8 +5137,8 @@ fn osearch_ranked(pg: &mut postgres::Client, http: &reqwest::blocking::Client,
         // has no episode route. CRS_NO_EPISODE=1 is the control arm.
         let h_episode = sc.spawn(|| {
             if std::env::var("CRS_NO_EPISODE").map(|v| v == "1").unwrap_or(false) { return Vec::new(); }
-            let (Ok(mut c), Ok(h)) = (pg_connect(), http_client()) else { return Vec::new() };
-            pg_episode_leg(&mut c, &h, query, project, pool).unwrap_or_default()
+            let (Some(v), Ok(mut c)) = (q.vec(), pg_connect()) else { return Vec::new() };
+            pg_episode_leg(&mut c, v, query, project, pool).unwrap_or_default()
         });
         (h_pin.join().unwrap_or_default(),
          h_recall.join().unwrap_or_default(),
@@ -5177,7 +5204,8 @@ fn osearch_ranked(pg: &mut postgres::Client, http: &reqwest::blocking::Client,
     }
 
     let mut ranked_ids: Vec<i64> = score.keys().copied().collect();
-    ranked_ids.sort_by(|a, b| score[b].partial_cmp(&score[a]).unwrap_or(std::cmp::Ordering::Equal));
+    // Equal scores are common; newest first, or the order changes from run to run.
+    ranked_ids.sort_by(|a, b| score[b].partial_cmp(&score[a]).unwrap_or(std::cmp::Ordering::Equal).then(b.cmp(a)));
     let fused_n = score.len();
     let ranked: Vec<(PgRow, String)> = ranked_ids.iter().take(limit)
         .map(|key| (row_of[key].clone(), legs_of[key].join("+")))
@@ -5361,29 +5389,24 @@ fn cmd_osearch(query: &str, project: Option<&str>, limit: usize, no_img: bool, w
     }
 
     let mut pg = pg_connect()?;
-    let http = http_client()?;
 
     // Skill leg, run CONCURRENTLY with the three row legs on its own connection.
-    // It needs a local embed (the row legs may get theirs server-side via the
-    // daemon, so there is nothing to share), and serially that embed was pure
-    // added latency on every single prompt — the auto-osearch hook runs this on
-    // each user message under a 12s timeout. Alongside, it costs nothing: it
-    // finishes long before the slowest row leg.
+    // Serially it was pure added latency on every single prompt — the auto-osearch
+    // hook runs this on each user message under a 12s timeout. All legs share one
+    // embedding of the question (`qv`).
+    let qv = QueryVec::new(text);
     let (r, skill_hits) = std::thread::scope(|sc| {
         let sk = sc.spawn(|| {
-            let (Ok(mut c), Ok(h)) = (pg_connect(), http_client()) else { return Vec::new() };
-            match embed_text(&h, text) {
-                Ok(e) => skill_leg(&mut c, &e, 2),
-                Err(_) => Vec::new(),
-            }
+            let (Some(v), Ok(mut c)) = (qv.vec(), pg_connect()) else { return Vec::new() };
+            skill_leg(&mut c, v, 2)
         });
         // --for-prompt drops rows after ranking, so over-fetch to still fill `limit`.
         let fetch = if for_prompt { limit * 3 } else { limit };
-        let mut r = osearch_ranked(&mut pg, &http, text, eff_project.as_deref(), fetch, include_img, eff_since, eff_until);
+        let mut r = osearch_ranked(&mut pg, &qv, eff_project.as_deref(), fetch, include_img, eff_since, eff_until);
         // A date we guessed must not hide the answer. An explicit --since is obeyed.
         if r.ranked.is_empty() && since_hours.is_none() && (eff_since.is_some() || eff_until.is_some()) {
             eprintln!("# nothing in that date range — searching all dates instead");
-            r = osearch_ranked(&mut pg, &http, query, eff_project.as_deref(), fetch, include_img, None, None);
+            r = osearch_ranked(&mut pg, &QueryVec::new(query), eff_project.as_deref(), fetch, include_img, None, None);
         }
         (r, sk.join().unwrap_or_default())
     });
@@ -6177,8 +6200,6 @@ fn cmd_osearch_eval(queryset_path: &str, k: usize, variant: &str) -> Result<()> 
         .map_err(|e| anyhow!("read {}: {}", queryset_path, e))?;
     let queries: Vec<EvalQuery> = serde_json::from_str(&raw)
         .map_err(|e| anyhow!("parse {}: {}", queryset_path, e))?;
-    let mut pg = pg_connect()?;
-    let http = http_client()?;
 
     // (category, precision, recall, mrr) accumulators
     use std::collections::BTreeMap;
@@ -6192,10 +6213,10 @@ fn cmd_osearch_eval(queryset_path: &str, k: usize, variant: &str) -> Result<()> 
         // Reconnect per query — a single long-lived connection over WAN drops mid-eval,
         // silently emptying every subsequent GT/search (pg_fts Err → unwrap_or_default).
         // A fresh connection per query is robust (eval is not perf-critical).
-        pg = match pg_connect() { Ok(c) => c, Err(e) => { eprintln!("  [reconnect err: {}]", e); continue; } };
+        let mut pg = match pg_connect() { Ok(c) => c, Err(e) => { eprintln!("  [reconnect err: {}]", e); continue; } };
         // GT: lexical oracle for the entity, filtered by project (via pg_fts) + date.
         if !q.gt_sessions.is_empty() {
-            let res = osearch_ranked(&mut pg, &http, &q.nl, None, k, false, None, None);
+            let res = osearch_ranked(&mut pg, &QueryVec::new(&q.nl), None, k, false, None, None);
             let is_hit = |r: &PgRow| q.gt_sessions.iter().any(|g| r.session_id.starts_with(g.as_str()));
             let first = res.ranked.iter().position(|(r, _)| is_hit(r));
             // One right conversation in the top k is the whole answer: recall = success@k.
@@ -6228,9 +6249,9 @@ fn cmd_osearch_eval(queryset_path: &str, k: usize, variant: &str) -> Result<()> 
         let res = if variant == "osearch-selfquery" {
             let (cq, s, u, p) = extract_filters(&q.nl);
             let qtext = if cq.trim().is_empty() { q.nl.clone() } else { cq };
-            osearch_ranked(&mut pg, &http, &qtext, p.as_deref(), k, false, s, u)
+            osearch_ranked(&mut pg, &QueryVec::new(&qtext), p.as_deref(), k, false, s, u)
         } else {
-            osearch_ranked(&mut pg, &http, &q.nl, None, k, false, None, None)
+            osearch_ranked(&mut pg, &QueryVec::new(&q.nl), None, k, false, None, None)
         };
         let topk: Vec<i64> = res.ranked.iter().filter_map(|(r, _)| r.id).collect();
         let hits = topk.iter().filter(|id| gt.contains(id)).count();
@@ -6624,10 +6645,9 @@ fn cmd_episode_missing(max_sessions: usize, days: i64, idle_hours: i64, only_ses
 /// message where the episode starts so RRF can fuse it with the other legs by msg id.
 /// The row's content is replaced by an episode card — that is what the reader sees.
 #[cfg(feature = "pg-backend")]
-fn pg_episode_leg(client: &mut postgres::Client, http: &reqwest::blocking::Client, query: &str,
+fn pg_episode_leg(client: &mut postgres::Client, emb: &[f32], query: &str,
                   project: Option<&str>, limit: usize) -> Result<Vec<PgRow>> {
-    let emb = embed_pg_query(http, query)?;
-    let lit = vec_literal(&emb);
+    let lit = vec_literal(emb);
     let proj_like: Option<String> = project.map(|p| format!("%{}%", p));
     let sql = format!(
         "WITH k AS (
@@ -6895,6 +6915,29 @@ mod search_query_tests {
     fn user_text_never_reaches_the_sql() {
         let b = parse_fts_bool("x'); DROP TABLE msg;-- OR y").unwrap_or(FtsBool { leaves: vec![], template: String::new(), has_not: false });
         assert!(!b.template.contains("DROP"));
+    }
+
+    #[test]
+    fn a_question_is_embedded_once_for_all_legs() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let (q, calls) = (QueryVec::new("x"), AtomicUsize::new(0));
+        std::thread::scope(|s| for _ in 0..4 { s.spawn(|| {
+            let v = q.vec_with(|_| { calls.fetch_add(1, SeqCst); std::thread::sleep(std::time::Duration::from_millis(50)); Ok(vec![1.0]) });
+            assert_eq!(v, Some(&[1.0f32][..]));
+        }); });
+        assert_eq!(calls.load(SeqCst), 1);
+        assert_eq!(QueryVec::new("x").vec_with(|_| bail!("down")), None);
+    }
+
+    #[test]
+    fn a_vector_survives_the_socket_and_a_wrong_one_is_ignored() {
+        let v: Vec<f32> = (0..PG_VEC_DIM).map(|i| (i as f32).sin() / 30.0).collect();
+        let line = serde_json::json!({"emb": Some(&v[..])}).to_string();
+        let back: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(vec_from_json(back.get("emb")), Some(v));
+        assert_eq!(vec_from_json(Some(&serde_json::json!([1.0, 2.0]))), None);
+        assert_eq!(vec_from_json(Some(&serde_json::Value::Null)), None);
+        assert_eq!(vec_from_json(None), None);
     }
 
     #[test]
