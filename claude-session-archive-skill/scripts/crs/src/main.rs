@@ -5420,10 +5420,10 @@ fn cmd_osearch(query: &str, project: Option<&str>, limit: usize, no_img: bool, w
     // Printed BEFORE the rows, because it answers a different question: the rows
     // say "here is what you did", a skill says "here is how this is done, don't
     // re-derive it". A pointer only — never fetched or executed automatically.
-    // The 0.62 cut-off keeps it silent on unrelated queries; without it every
-    // search would name its nearest skill, which is how a hint becomes noise
-    // people learn to scroll past.
-    for (name, desc, dist) in skill_hits.iter().filter(|(_, _, d)| *d < 0.62) {
+    // The cut-off keeps it silent on unrelated queries; without it every search
+    // would name its nearest skill, which is how a hint becomes noise people
+    // learn to scroll past.
+    for (name, desc, dist) in skill_hits.iter().filter(|(_, _, d)| skill_is_close(*d)) {
         let short: String = desc.chars().take(110).collect();
         println!("📌 現成 SOP: {name}  (d={dist:.3})  → crs skill-sync {name}");
         println!("   {short}");
@@ -6144,6 +6144,20 @@ fn cmd_skill_suggest(min_count: usize, min_days: usize, radius: f64, covered: f6
     println!("\n這是名單,不是 skill —— 要不要寫、寫成什麼樣,你決定。");
     println!("寫好後:crs skill-publish ~/.claude/skills/<名字>");
     Ok(())
+}
+
+/// How close a published skill must be to the question before osearch names it.
+/// Was 0.62, which let one release-document skill answer questions about Redis and
+/// phones: 2,702 of 2,708 past hints passed it. Measured 2026-12-31 with bge-m3 on 14
+/// questions that skill does answer and 20 it does not: 0.40 keeps 9 of the 14 and
+/// 1 of the 20, and would have let through 59 of the 2,708. A miss is cheap — the
+/// skill is still in the agent's own list — a wrong hint is read on every prompt.
+#[cfg(feature = "pg-backend")]
+const SKILL_HINT_MAX_DIST: f64 = 0.40;
+
+#[cfg(feature = "pg-backend")]
+fn skill_is_close(dist: f64) -> bool {
+    dist < SKILL_HINT_MAX_DIST
 }
 
 /// osearch's skill leg: nearest published SOPs for the query. Returned as
@@ -6927,6 +6941,14 @@ mod search_query_tests {
         let (_, tool, text) = flatten_content(&rec);
         assert_eq!(tool.as_deref(), Some("Write"));
         assert!(text.len() > 50_000 && text.contains("xEND"));
+    }
+
+    #[cfg(feature = "pg-backend")]
+    #[test]
+    fn only_a_close_skill_is_suggested() {
+        assert!(skill_is_close(0.292)); // "make the 1.3.15 release documents"
+        assert!(!skill_is_close(0.558)); // "can Redis sit in front of PG?"
+        assert!(!skill_is_close(0.615)); // "a PC caught malware"
     }
 
     #[test]
