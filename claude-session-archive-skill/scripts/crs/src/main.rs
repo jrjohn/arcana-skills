@@ -244,6 +244,21 @@ enum Cmd {
         #[arg(long, default_value = "180")]
         days: i64,
     },
+    /// Print the episode cards closest in meaning to a sentence, or nothing when none is close.
+    /// Cheap enough for every prompt: one embedding, one small index, no full search. (pg-backend)
+    #[cfg(feature = "pg-backend")]
+    CardNear {
+        text: String,
+        /// Only cards at most this far (cosine distance). Read by hand on 260 real prompts
+        /// (2026-12-31): under 0.33 nearly every card fits, from 0.33 to 0.36 about half do not.
+        #[arg(long, default_value_t = 0.33)]
+        max: f64,
+        #[arg(long, default_value_t = 2)]
+        limit: usize,
+        /// Cards already listed in this file are skipped; the ones printed are added to it
+        #[arg(long)]
+        seen: Option<std::path::PathBuf>,
+    },
     /// Count recent episode cards and flag any that still seem to show a password.
     /// Prints counts and card ids only, never the text; exit code 3 if any is flagged. (pg-backend)
     #[cfg(feature = "pg-backend")]
@@ -4514,6 +4529,8 @@ fn handle_client(
         // without it the orient leg had no daemon path and opened a direct TLS
         // connection every time (connect 613ms direct against 2ms via the socket).
         "orient" => pg_distill_orient(&mut *conn, &emb()?, project, limit, since.is_some() || until.is_some())?,
+        // `crs card-near`: episode cards by meaning only (an empty query silences the word half).
+        "cards" => pg_episode_leg(&mut *conn, &emb()?, "", project, limit)?,
         _ => pg_fts(&mut *conn, query, project, limit, include_img, since, until)?,
     };
     let query_ms = t0.elapsed().as_millis();
@@ -6783,6 +6800,39 @@ fn looks_like_leak(text: &str, known: &[String]) -> bool {
     })
 }
 
+/// Which cards to show: close enough, not shown before, nearest first. The key is the title
+/// line, because two events of one conversation can start at the same message.
+#[cfg(feature = "pg-backend")]
+fn fresh_close_cards(rows: Vec<PgRow>, max: f64, limit: usize, seen: &std::collections::HashSet<String>) -> Vec<(String, PgRow)> {
+    rows.into_iter()
+        // An older daemon answers an unknown mode with ordinary messages.
+        .filter(|r| r.content.starts_with("🧭 [事件]") && r.score.is_some_and(|d| d <= max))
+        .map(|r| (format!("{}|{}", r.session_id, r.content.split(" — ").next().unwrap_or("")), r))
+        .filter(|(k, _)| !seen.contains(k))
+        .take(limit)
+        .collect()
+}
+
+#[cfg(feature = "pg-backend")]
+fn cmd_card_near(text: &str, max: f64, limit: usize, seen_file: Option<&Path>) -> Result<()> {
+    let seen: std::collections::HashSet<String> = seen_file.and_then(|p| fs::read_to_string(p).ok())
+        .map(|s| s.lines().map(String::from).collect()).unwrap_or_default();
+    let emb = embed_pg_query(&http_client()?, text)?;
+    let pool = limit * 4;
+    let rows = match try_daemon("cards", text, Some(&emb), None, pool, false, (None, None)) {
+        Some((rows, _)) => rows,
+        None => pg_episode_leg(&mut pg_connect()?, &emb, "", None, pool)?,
+    };
+    let show = fresh_close_cards(rows, max, limit, &seen);
+    for (_, r) in &show { println!("[episode] {}", fmt_pg_row(r, 700)); }
+    if let (Some(p), false) = (seen_file, show.is_empty()) {
+        use std::io::Write as _;
+        let mut f = fs::OpenOptions::new().create(true).append(true).open(p)?;
+        for (k, _) in &show { writeln!(f, "{k}")?; }
+    }
+    Ok(())
+}
+
 /// `crs episode-check`: counts only, never the text. Exit code 3 when a card looks like it
 /// still shows a password, so a scheduler can stop itself.
 #[cfg(feature = "pg-backend")]
@@ -7130,6 +7180,18 @@ mod episode_tests {
     }
 
     #[test]
+    fn close_cards_are_shown_once_and_only_cards() {
+        let row = |sid: &str, c: &str, d: f64| PgRow { id: Some(1), ts: None, project: "p".into(), session_id: sid.into(),
+            role: "user".into(), tool_name: None, content: c.into(), score: Some(d) };
+        let rows = || vec![row("s1", "plain message", 0.1), row("s1", "🧭 [事件] A — 真因:x", 0.2),
+                           row("s1", "🧭 [事件] B — 真因:y", 0.3), row("s2", "🧭 [事件] C — 真因:z", 0.5)];
+        let first = fresh_close_cards(rows(), 0.33, 2, &Default::default());
+        assert_eq!(first.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["s1|🧭 [事件] A", "s1|🧭 [事件] B"]);
+        let seen = [first[0].0.clone()].into_iter().collect();
+        assert_eq!(fresh_close_cards(rows(), 0.33, 2, &seen).len(), 1);
+    }
+
+    #[test]
     fn leak_check_flags_passwords_and_not_paths_or_masks() {
         for bad in ["密碼是 zz-Hidden99", "password: other-one1", "新密碼 `Abcd12345`", "密碼改成Qwer98765"] {
             assert!(looks_like_leak(bad, &[]), "{bad}");
@@ -7318,6 +7380,8 @@ fn main() -> Result<()> {
         Cmd::SkillList => cmd_skill_list(),
         Cmd::SkillSuggest { min_count, min_days, radius, covered, days } =>
             cmd_skill_suggest(min_count, min_days, radius, covered, days),
+        #[cfg(feature = "pg-backend")]
+        Cmd::CardNear { text, max, limit, seen } => cmd_card_near(&text, max, limit, seen.as_deref()),
         #[cfg(feature = "pg-backend")]
         Cmd::EpisodeCheck { hours } => cmd_episode_check(hours),
         #[cfg(feature = "pg-backend")]
