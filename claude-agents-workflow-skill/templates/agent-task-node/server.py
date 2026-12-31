@@ -11844,6 +11844,8 @@ def _main_first(pr_url, gh=None):
         pr = gh(["api", "repos/%s/pulls/%s" % m.groups()]) or {}
         if pr.get("merged") or pr.get("state") != "open":
             return None
+        if pr.get("draft") is True:                              # 轉正式、而且還是全綠,名單會自己再送;不叫 AI 看草稿
+            return {"merged": False, "reason": "Not merged: 還是草稿;轉正式以後自己再送", "waitBase": (pr.get("base") or {}).get("ref") or "main"}
         if _into_main(pr) is not True:                           # 讀不到的由 server_merge 說「不合」
             return None
         base = (pr.get("base") or {}).get("ref") or "main"

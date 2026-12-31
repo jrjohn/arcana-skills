@@ -122,6 +122,11 @@ if "waitBase" in m.server_merge(URL, READY, gh=Hub(draft=True)):
 # 叫 AI 以前先看主線;排不進名單要說出來。
 if m._main_first(URL, Hub()) is not None or (m._main_first(URL, Hub(main_lamps=[])) or {}).get("waitBase") != "main" or m._main_first(URL, Hub(state="closed")) is not None:
     fails.append("_main_first 判錯")
+# 草稿:不叫 AI、留在名單(轉正式才送由 main_lamp_selftest 考)。關掉的草稿、讀不到是不是草稿的,不可以留。
+for label, want, hub in [("草稿", "main", Hub(draft=True)), ("草稿,主線又是紅的", "main", Hub(draft=True, main_lamps=[{"context": J, "state": "error"}])),
+                         ("草稿,合進別人的分支", "feat/x", Hub(draft=True, **side)), ("關掉的草稿", None, Hub(draft=True, state="closed")), ("沒說是不是草稿", None, Hub(draft=None))]:
+    if (m._main_first(URL, hub) or {}).get("waitBase") != want or hub.writes:
+        fails.append("送來的是%s:該排在 %s" % (label, want))
 class Q:
     got = []
     def finish(self, *a): self.got.append(a); return True
