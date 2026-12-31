@@ -11846,6 +11846,10 @@ def _main_first(pr_url, gh=None):
             return None
         if pr.get("draft") is True:                              # 轉正式、而且還是全綠,名單會自己再送;不叫 AI 看草稿
             return {"merged": False, "reason": "Not merged: 還是草稿;轉正式以後自己再送", "waitBase": (pr.get("base") or {}).get("ref") or "main"}
+        # Jenkins 一考綠就送,那時它自己那盞燈還沒亮完。AI 會答「不行」而被移出名單,所以先等。
+        fail, pend = _check_buckets([c for c in _head_checks(gh, m.group(1), str((pr.get("head") or {}).get("sha") or "")) if c.get("context") != _REVIEW_LAMP])
+        if pend and not fail:
+            return {"merged": False, "reason": "Not merged: 還有 %d 盞燈沒亮完;亮了再自己送" % pend, "waitRetry": True}
         if _into_main(pr) is not True:                           # 讀不到的由 server_merge 說「不合」
             return None
         base = (pr.get("base") or {}).get("ref") or "main"

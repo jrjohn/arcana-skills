@@ -127,6 +127,12 @@ for label, want, hub in [("草稿", "main", Hub(draft=True)), ("草稿,主線又
                          ("草稿,合進別人的分支", "feat/x", Hub(draft=True, **side)), ("關掉的草稿", None, Hub(draft=True, state="closed")), ("沒說是不是草稿", None, Hub(draft=None))]:
     if (m._main_first(URL, hub) or {}).get("waitBase") != want or hub.writes:
         fails.append("送來的是%s:該排在 %s" % (label, want))
+# 燈還沒亮完就送來:等,不叫 AI。有紅的、只差要人看的那一盞,都不是這一種。
+late = {"context": "continuous-integration/jenkins/pr-merge", "state": "pending"}
+for label, want, extra in [("還有一盞沒亮完", True, [late]), ("都亮了", False, []), ("有一盞是紅的", False, [late, {"context": "x", "state": "failure"}]), ("只差要人看的", False, [{"context": "manager-review", "state": "pending"}])]:
+    r = m._main_first(URL, Hub(statuses=GREEN + extra)) or {}
+    if bool(r.get("waitRetry")) is not want or "waitBase" in r:
+        fails.append("送來時%s:%s" % (label, r))
 class Q:
     got = []
     def finish(self, *a): self.got.append(a); return True
