@@ -522,6 +522,12 @@ Client side:
 | `evidence`, `verified` | a quote and whether it is really in the transcript (`exact` / `partial` / `missing`) |
 | `summary_embedding`, `summary_tsv` | the osearch episode leg |
 
+`dead_ends` (JSONB, ver 2) = what was really tried and failed: `tried`, `why`, `instead`, `when`, `seq`, `date`. The extractor now also reads commands and shortened results, about twice the input. Rows must point at a real `seq`; after 90 days the card says "may have changed" instead of "don't". A database made before ver 2 needs one `crs episode-missing --dry-run` to add the column, or the episode leg returns nothing.
+
+Passwords: each one is given a name before the transcript is sent (`SecretNames`), and the stored card has the address of the shortest row that states it, plus the command that prints that row: `crs at <session_id> <seq>`. Put the core of any shared password in `~/.config/crs/secret-literals.txt` (0600); the whole word around it is masked.
+
+osearch shows the best card first when its distance is below 0.34 (`CRS_CARD_FIRST=0` turns it off). 37 incidents, k=10: MRR 0.608 → 0.753, success 0.811 → 0.838.
+
 `episode_state(session_id, seq_done)` records how far each session has been read, so a session that continues later only sends its new part.
 
 ```bash

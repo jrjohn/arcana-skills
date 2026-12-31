@@ -184,6 +184,13 @@ enum Cmd {
         #[arg(long, default_value = "all")]
         visibility: String,
     },
+    /// Print stored rows in full by session id and row number, as cards give them. (pg-backend)
+    #[cfg(feature = "pg-backend")]
+    At {
+        session: String,
+        #[arg(required = true)]
+        seqs: Vec<i32>,
+    },
     /// Set the short questions a published skill answers; osearch compares each one
     /// with what was asked. Replaces the skill's previous set. (pg-backend)
     #[cfg(feature = "pg-backend")]
@@ -5084,6 +5091,14 @@ struct OsearchResult {
     fused_n: usize,
 }
 
+/// How close the best episode card must be to be shown first. Measured 2026-12-31 on 300
+/// real user messages: below 0.34 nearly every card was about the same matter; 0.34–0.37
+/// was about half. `CRS_CARD_FIRST=0` is the control arm.
+#[cfg(feature = "pg-backend")]
+fn card_first_max_dist() -> f64 {
+    std::env::var("CRS_CARD_FIRST").ok().and_then(|v| v.parse().ok()).unwrap_or(0.34)
+}
+
 // Fetch the three legs + adaptive-weighted RRF fusion; returns the ranked rows
 // (truncated to `limit`) + per-leg counts. Shared by `cmd_osearch` (prints) and
 // `cmd_osearch_eval` (scores) so both walk the identical ranking path.
@@ -5218,6 +5233,11 @@ fn osearch_ranked(pg: &mut postgres::Client, q: &QueryVec, project: Option<&str>
     let mut ranked_ids: Vec<i64> = score.keys().copied().collect();
     // Equal scores are common; newest first, or the order changes from run to run.
     ranked_ids.sort_by(|a, b| score[b].partial_cmp(&score[a]).unwrap_or(std::cmp::Ordering::Equal).then(b.cmp(a)));
+    // The episode leg votes alone for its card, so fusion buried it: the card that answers
+    // "the mail account password is wrong" was first in its leg and absent from the ten.
+    if let Some(id) = episode.first().filter(|r| r.score.is_some_and(|d| d < card_first_max_dist())).and_then(|r| r.id) {
+        if let Some(at) = ranked_ids.iter().position(|x| *x == id) { ranked_ids[..=at].rotate_right(1); }
+    }
     let fused_n = score.len();
     let ranked: Vec<(PgRow, String)> = ranked_ids.iter().take(limit)
         .map(|key| (row_of[key].clone(), legs_of[key].join("+")))
@@ -5443,7 +5463,9 @@ fn cmd_osearch(query: &str, project: Option<&str>, limit: usize, no_img: bool, w
         let prefix = if with_id {
             format!("id={} sid={} ", row.id.unwrap_or(-1), row.session_id.chars().take(8).collect::<String>())
         } else { String::new() };
-        println!("{}[{}] {}", prefix, tag, fmt_pg_row(row, 200));
+        // A card with dead ends is worth its length: cut at 200 it would lose them.
+        let width = if row.content.starts_with("🧭 [事件]") && (row.content.contains("❌ 別試") || row.content.contains("⏳ 以前沒用")) { 700 } else { 200 };
+        println!("{}[{}] {}", prefix, tag, fmt_pg_row(row, width));
     }
     eprintln!("\n# osearch(RRF): pin={} recall={} orient={} → {} fused, top {} shown",
         r.pin_n, r.recall_n, r.orient_n, r.fused_n, r.ranked.len());
@@ -6387,6 +6409,7 @@ CREATE TABLE IF NOT EXISTS msg_episode (
       coalesce(fix,'') || ' ' || coalesce(lesson,''))) STORED,
   created TIMESTAMPTZ DEFAULT now()
 );
+ALTER TABLE msg_episode ADD COLUMN IF NOT EXISTS dead_ends JSONB NOT NULL DEFAULT '[]';
 CREATE INDEX IF NOT EXISTS msg_episode_session ON msg_episode(session_id);
 CREATE INDEX IF NOT EXISTS msg_episode_tsv ON msg_episode USING gin(summary_tsv);
 CREATE INDEX IF NOT EXISTS msg_episode_hnsw ON msg_episode USING hnsw(summary_embedding vector_cosine_ops);
@@ -6404,21 +6427,82 @@ ALTER TABLE episode_state FORCE ROW LEVEL SECURITY;
 ";
 
 #[cfg(feature = "pg-backend")]
-const EPISODE_VER: i32 = 1;
+const EPISODE_VER: i32 = 2;
 
 #[cfg(feature = "pg-backend")]
-const EPISODE_PROMPT: &str = r#"你會讀到一段 Claude Code 對話的逐字稿(只有使用者的話和 AI 的說明,工具輸出已拿掉)。每則前面有 [日期 時間 角色 #序號]。
+const EPISODE_PROMPT: &str = r#"你會讀到一段 Claude Code 對話的逐字稿(使用者的話、AI 的說明,以及 AI 下的〔指令〕與它的簡短〔結果〕)。每則前面有 [日期 時間 角色 #序號]。
 
 任務:抽出這段對話裡的「事件」。一個事件 = 一段「出了事 → 查出真正原因 → 修好(或決定不修)」,或一個定下來的做法/決定,而且換個人接手也學得到東西。
 
 要:踩到的坑、被推翻的誤判、看起來成功其實沒做到、設計取捨與理由、還沒解決的事。
 不要:純進度回報、閒聊、純操作步驟、沒有原因的現象。寧缺勿濫,0 條也正常。同一件事講好幾次只算一條,以最後的結論為準。
 
+另外抽「試過沒用的做法」(dead_ends):真的執行過、而且後面的結果或使用者的話證明行不通的做法。
+- 只考慮過、評估過、沒有真的執行的,不要寫。
+- 指令沒有報錯不等於有效:要有後續驗證或使用者認可,才算有效的 fix。
+- 打錯字、引號寫錯這種馬上改好的小失誤不要寫。
+- 因為當時的條件才失敗(沒權限、版本舊、主機關機)要在 when 註明。
+- 帳密失效也算。逐字稿裡的密碼已換成〔密碼A〕〔密碼B〕這種代號。每一組不能再用的都各寫一條:「不對」是一條,「對但已過期」或「已被換掉」是另一條。instead 寫現在有效的那一組的代號,例如「〔密碼F〕」;代號照抄,不要自己改寫。不要多做解釋。
+- seq 填看得出失敗的那一則的序號。沒有就給空陣列,不要硬湊。
+
 安全:絕對不可寫出任何密碼、token、金鑰、PSK 的值,一律寫「密碼由 MIS 保管」。
 
 不要使用任何工具,直接輸出。只輸出 JSON Lines(一行一個 JSON 物件,不要 markdown、不要其他文字):
-{"kind":"incident|procedure|decision|pending","topic":"<系統或領域,2~8 字>","title":"<15 字內>","seq_from":<開始的序號>,"seq_to":<結束的序號>,"symptom":"<看到什麼>","root_cause":"<真正原因;沒有就空字串>","fix":"<怎麼修;沒修寫 未修 + 原因>","outcome":"<最後結果:修好了沒、怎麼驗證的>","lesson":"<一句換個專案也適用的教訓>","identifiers":["IP、主機、PR 編號、錯誤訊息等,最多 8 個"],"evidence":"<原文照抄 30~150 字,可用 ... 省略中間;密碼改成 ***>"}
+{"kind":"incident|procedure|decision|pending","topic":"<系統或領域,2~8 字>","title":"<15 字內>","seq_from":<開始的序號>,"seq_to":<結束的序號>,"symptom":"<看到什麼>","root_cause":"<真正原因;沒有就空字串>","fix":"<怎麼修;沒修寫 未修 + 原因>","outcome":"<最後結果:修好了沒、怎麼驗證的>","lesson":"<一句換個專案也適用的教訓>","dead_ends":[{"tried":"<試了什麼>","why":"<為什麼不行>","instead":"<改用什麼;不知道就空字串>","when":"<當時的條件;沒有就空字串>","seq":<序號>}],"identifiers":["IP、主機、PR 編號、錯誤訊息等,最多 8 個"],"evidence":"<原文照抄 30~150 字,可用 ... 省略中間;密碼改成 ***>"}
 全部用繁體中文,指令與專有名詞照原樣。"#;
+
+/// Something that was really tried and did not work. `date` (YYYY-MM-DD) is ours, from the row
+/// `seq` points at: a failure is only evidence about the day it happened.
+#[cfg(feature = "pg-backend")]
+#[derive(Debug, Clone, serde::Serialize, Deserialize, Default)]
+struct DeadEnd {
+    #[serde(default)] tried: String,
+    #[serde(default)] why: String,
+    #[serde(default)] instead: String,
+    #[serde(default)] when: String,
+    #[serde(default)] seq: Option<i64>,
+    #[serde(default)] date: String,
+}
+
+/// Older than this, a dead end is shown as worth trying again.
+#[cfg(feature = "pg-backend")]
+const DEAD_END_FRESH_DAYS: i64 = 90;
+
+/// Keep what the transcript can back: the failure must point at a row that was in it,
+/// and must have happened — the model was seen once listing an option it only weighed.
+#[cfg(feature = "pg-backend")]
+fn supported_dead_ends(found: Vec<DeadEnd>, dates: &std::collections::HashMap<i64, chrono::NaiveDate>) -> Vec<DeadEnd> {
+    const NOT_TRIED: [&str; 6] = ["未執行", "沒有執行", "沒執行", "僅評估", "只評估", "僅考慮"];
+    found.into_iter()
+        .filter(|d| !d.tried.trim().is_empty() && !d.why.trim().is_empty())
+        .filter(|d| !d.tried.starts_with("考慮") && !NOT_TRIED.iter().any(|w| d.why.contains(w) || d.tried.contains(w)))
+        .filter_map(|mut d| { d.date = dates.get(&d.seq?)?.to_string(); Some(d) })
+        .collect()
+}
+
+/// The dead ends of one episode as shown on its card, newest first.
+#[cfg(feature = "pg-backend")]
+fn dead_end_card(all: &[DeadEnd], today: chrono::NaiveDate) -> String {
+    let mut list: Vec<&DeadEnd> = all.iter().collect();
+    list.sort_by(|a, b| b.date.cmp(&a.date));
+    let clip = |t: &str, n: usize| -> String { t.chars().take(n).collect() };
+    list.iter().take(3).map(|d| {
+        let old = d.date.parse::<chrono::NaiveDate>().is_ok_and(|x| (today - x).num_days() > DEAD_END_FRESH_DAYS);
+        let head = if old { "⏳ 以前沒用,可能已改變" } else { "❌ 別試" };
+        let cond = if d.when.trim().is_empty() { String::new() } else { format!(",{}", clip(&d.when, 30)) };
+        let instead = if d.instead.trim().is_empty() { String::new() } else { format!(" ✅ 改用:{}", clip(&d.instead, 60)) };
+        format!("{head}({}{cond}):{} — {}{instead}", d.date, clip(&d.tried, 60), clip(&d.why, 50))
+    }).collect::<Vec<_>>().join(" ")
+}
+
+/// The command that prints the password(s) a card tells the reader to use instead.
+#[cfg(feature = "pg-backend")]
+fn password_command(card: &str, session_id: &str) -> String {
+    let re = regex::Regex::new(r"✅ 改用:[^❌⏳]*?〔密碼在 #(\d+)〕").expect("static regex");
+    let mut seqs: Vec<&str> = re.captures_iter(card).filter_map(|c| c.get(1)).map(|m| m.as_str()).collect();
+    seqs.dedup();
+    if seqs.is_empty() { String::new() } else { format!(" 🔑 crs at {session_id} {}", seqs.join(" ")) }
+}
 
 /// One extracted episode, as the model returned it.
 #[cfg(feature = "pg-backend")]
@@ -6434,6 +6518,7 @@ struct EpisodeOut {
     #[serde(default)] fix: String,
     #[serde(default)] outcome: String,
     #[serde(default)] lesson: String,
+    #[serde(default)] dead_ends: Vec<DeadEnd>,
     #[serde(default)] identifiers: Vec<String>,
     #[serde(default)] evidence: String,
 }
@@ -6461,20 +6546,115 @@ fn verify_evidence(evidence: &str, source_norm: &str) -> &'static str {
     if found == pieces.len() { "exact" } else if found > 0 { "partial" } else { "missing" }
 }
 
+/// Every whole word that contains a known secret. A stored literal is often the core of
+/// a longer password (prefix, `!` at the end); masking only the core shows the rest.
+fn words_with_secret(text: &str, known: &[String]) -> Vec<String> {
+    let part = |c: char| c.is_ascii_graphic() && !"'\"`,:;()<>[]{}|/\\=".contains(c);
+    let mut out: Vec<String> = Vec::new();
+    for k in known.iter().filter(|k| k.len() >= 6) {
+        for (at, _) in text.match_indices(k.as_str()) {
+            let start = text[..at].char_indices().rev().take_while(|(_, c)| part(*c)).last().map_or(at, |(i, _)| i);
+            let end = at + k.len();
+            let stop = text[end..].char_indices().find(|(_, c)| !part(*c)).map_or(text.len(), |(i, _)| end + i);
+            let word = text[start..stop].trim_matches('*').trim_end_matches('.');
+            let word = if word.contains(k.as_str()) { word } else { k.as_str() };
+            if !out.iter().any(|w| w == word) { out.push(word.to_string()); }
+        }
+    }
+    out.sort_by_key(|w| std::cmp::Reverse(w.len()));
+    out
+}
+
+/// Gives each password in a transcript its own name, so the model can tell the dead one
+/// from the live one without seeing either.
+#[cfg(feature = "pg-backend")]
+struct SecretNames<'a> { known: &'a [String], names: Vec<SecretName> }
+
+/// `seq`/`len` = the shortest row that states the secret: the quickest one to read back.
+#[cfg(feature = "pg-backend")]
+struct SecretName { secret: String, label: String, seq: i32, len: usize }
+
+#[cfg(feature = "pg-backend")]
+impl<'a> SecretNames<'a> {
+    fn new(known: &'a [String]) -> Self { Self { known, names: Vec::new() } }
+
+    fn add(&mut self, secret: &str) {
+        if secret.len() < 4 || self.names.iter().any(|x| x.secret == secret) { return; }
+        let n = self.names.len();
+        let id = match u8::try_from(n) { Ok(i) if i < 26 => char::from(b'A' + i).to_string(), _ => n.to_string() };
+        self.names.push(SecretName { secret: secret.to_string(), label: format!("〔密碼{id}〕"), seq: 0, len: usize::MAX });
+    }
+
+    fn learn(&mut self, seq: i32, text: &str) {
+        for w in words_with_secret(text, self.known) { self.add(&w); }
+        let pats = [
+            r#"sshpass\s+-p\s*['"]?([^\s'"$〔]{4,})"#,
+            r#"(?i)(?:password|passwd|pwd|密碼|psk|secret|token|pass)["'*]*\s*[:=：]\s*["'`*]*([^\s,，、。;)）\]」"'`$〔<*{(|]{6,})"#,
+            r"[\w.+-]+@[\w-]+\.[\w.-]+\s*(?:/|換成?|改成?|密碼)\s*([!-~]{8,})",
+        ];
+        for p in pats {
+            let re = regex::Regex::new(p).expect("static regex");
+            for c in re.captures_iter(text) {
+                // `secret: String` is code. Naming that word would rewrite it everywhere.
+                if c[1].chars().any(|x| x.is_ascii_digit() || "!@#$%^&".contains(x)) { self.add(&c[1]); }
+            }
+        }
+        for x in &mut self.names {
+            if text.len() < x.len && text.contains(x.secret.as_str()) { x.seq = seq; x.len = text.len(); }
+        }
+    }
+
+    /// A label means nothing outside this transcript, so what is stored is the address of
+    /// the row that has the password. Done here, not by the model, which can misquote it.
+    fn to_address(&self, text: &str) -> String {
+        self.names.iter().fold(text.to_string(), |t, x| t.replace(x.label.as_str(), &format!("〔密碼在 #{}〕", x.seq)))
+    }
+
+    /// Call after `learn` has seen the whole text, or an early mention stays readable.
+    fn apply(&self, text: &str) -> String {
+        let mut names: Vec<&SecretName> = self.names.iter().filter(|x| x.secret.len() >= 6).collect();
+        names.sort_by_key(|x| std::cmp::Reverse(x.secret.len()));
+        names.iter().fold(text.to_string(), |t, x| t.replace(x.secret.as_str(), &x.label))
+    }
+}
+
+/// One stored row as the extractor reads it. Commands and results are cut to what shows
+/// whether they worked; whole outputs would be most of the transcript.
+#[cfg(feature = "pg-backend")]
+fn episode_line(content: &str) -> Option<String> {
+    let clip = |t: &str, n: usize| -> String { t.chars().take(n).collect() };
+    if let Some(rest) = content.strip_prefix("[TOOL_USE ") {
+        let (tool, input) = rest.split_once("] input=")?;
+        if !(["Bash", "Edit", "Write", "WebFetch"].contains(&tool) || tool.starts_with("mcp")) { return None; }
+        let v: Value = serde_json::from_str(input).unwrap_or(Value::Null);
+        let get = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("");
+        let what = [get("command"), get("file_path"), input].into_iter().find(|t| !t.is_empty()).unwrap_or("");
+        return Some(format!("〔指令 {tool}〕{}|{}", get("description"), clip(what, 320)));
+    }
+    if let Some(rest) = content.strip_prefix("[TOOL_RESULT]") {
+        let body = rest.trim();
+        let n = body.chars().count();
+        if n == 0 { return None; }
+        let short = if n <= 520 { body.to_string() } else {
+            format!("{} … {}", clip(body, 200), body.chars().skip(n - 300).collect::<String>())
+        };
+        return Some(format!("〔結果〕{short}"));
+    }
+    Some(clip(content, 2500))
+}
+
 /// Mask secrets before anything is written. `known` = literal secrets this machine
 /// knows (CRS_PG_PASSWORD plus lines of ~/.config/crs/secret-literals.txt). Patterns
 /// catch common token shapes. Returns (masked text, whether anything was masked).
 fn redact_secrets(text: &str, known: &[String]) -> (String, bool) {
     let mut out = text.to_string();
     let mut hit = false;
-    for k in known {
-        if k.len() >= 6 && out.contains(k.as_str()) { out = out.replace(k.as_str(), "***"); hit = true; }
-    }
+    for w in words_with_secret(text, known) { out = out.replace(&w, "***"); hit = true; }
     let pats = [
         r"ghp_[A-Za-z0-9]{20,}", r"github_pat_[A-Za-z0-9_]{20,}", r"sk-[A-Za-z0-9_-]{20,}",
         r"xox[abpr]-[A-Za-z0-9-]{10,}", r"AKIA[0-9A-Z]{16}", r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
         r"\b[A-Fa-f0-9]{32,}\b",
-        r"(?i)((?:password|passwd|pwd|密碼|psk|secret|token)\s*[:=：]\s*)[^\s,，。)）\]」]{4,}",
+        r"(?i)((?:password|passwd|pwd|密碼|psk|secret|token)\s*[:=：]\s*)[^\s,，。)）\]」〔]{4,}",
     ];
     for p in pats {
         let re = regex::Regex::new(p).expect("static regex");
@@ -6573,6 +6753,21 @@ fn cmd_episode_init() -> Result<()> {
     Ok(())
 }
 
+/// Print stored rows by address: the way back from a card to what was really said.
+#[cfg(feature = "pg-backend")]
+fn cmd_at(session: &str, seqs: &[i32]) -> Result<()> {
+    let mut pg = pg_connect()?;
+    let rows = pg.query("SELECT seq, ts, role, content FROM msg WHERE session_id = $1 AND seq = ANY($2) ORDER BY seq",
+                        &[&session, &seqs])?;
+    if rows.is_empty() { bail!("no such row: {session} {seqs:?}"); }
+    for r in &rows {
+        let ts: Option<chrono::DateTime<Utc>> = r.get(1);
+        println!("#{} {} {}\n{}\n", r.get::<_, i32>(0), ts.map(|t| t.to_rfc3339()).unwrap_or_default(),
+                 r.get::<_, String>(2), r.get::<_, String>(3));
+    }
+    Ok(())
+}
+
 /// Find quiet sessions with new content, extract episodes with Claude, verify,
 /// redact, embed, store. Resumable per session via episode_state.seq_done.
 #[cfg(feature = "pg-backend")]
@@ -6584,7 +6779,6 @@ fn cmd_episode_missing(max_sessions: usize, days: i64, idle_hours: i64, only_ses
     let max_out: u64 = std::env::var("CRS_EPISODE_MAX_OUTPUT").ok().and_then(|s| s.parse().ok()).unwrap_or(200_000);
     let timeout_s: u64 = std::env::var("CRS_EPISODE_TIMEOUT").ok().and_then(|s| s.parse().ok()).unwrap_or(900);
     const CHUNK_CHARS: usize = 250_000;
-    const PER_MSG: usize = 2500;
     let known = episode_known_secrets();
     let http = http_client()?;
     let mut pg = pg_connect()?;
@@ -6611,13 +6805,12 @@ fn cmd_episode_missing(max_sessions: usize, days: i64, idle_hours: i64, only_ses
     };
     println!("episode-missing: {} session(s) to process (model={model}, max_output={max_out})", sessions.len());
 
-    let (mut total_out, mut total_eps, mut total_redacted) = (0u64, 0usize, 0usize);
+    let (mut total_out, mut total_eps, mut total_redacted, mut total_dead) = (0u64, 0usize, 0usize, 0usize);
     let mut verified_count: std::collections::BTreeMap<&str, usize> = Default::default();
     'sessions: for (sid, project, seq_done) in sessions {
         let rows = pg.query(
             "SELECT seq, ts, role, content FROM msg
              WHERE session_id = $1 AND seq > $2 AND role IN ('user','assistant')
-               AND content NOT LIKE '[TOOL_%'
                AND content !~ '^(Another Claude session sent a message|<task-notification|\\[Request interrupted|This session is being continued|<local-command|<command-name)'
              ORDER BY seq", &[&sid, &seq_done])?;
         let max_seq: i32 = pg.query_one("SELECT coalesce(max(seq), $2) FROM msg WHERE session_id=$1", &[&sid, &seq_done])?.get(0);
@@ -6633,13 +6826,19 @@ fn cmd_episode_missing(max_sessions: usize, days: i64, idle_hours: i64, only_ses
         let mut chunks: Vec<(String, i32)> = Vec::new();
         let mut cur = String::new();
         let mut cur_last = seq_done;
+        let mut names = SecretNames::new(&known);
+        let mut dates: std::collections::HashMap<i64, chrono::NaiveDate> = Default::default();
         for r in &rows {
             let seq: i32 = r.get(0);
             let ts: Option<chrono::DateTime<Utc>> = r.get(1);
             let role: String = r.get(2);
             let content: String = r.get(3);
-            let when = ts.map(|t| t.with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap()).format("%m-%d %H:%M").to_string()).unwrap_or_default();
-            let body: String = content.chars().take(PER_MSG).collect();
+            let local = ts.map(|t| t.with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap()));
+            let when = local.map(|t| t.format("%m-%d %H:%M").to_string()).unwrap_or_default();
+            // Learn from the full text: a cut can end in the middle of a password.
+            names.learn(seq, &content);
+            let Some(body) = episode_line(&names.apply(&content)) else { continue };
+            if let Some(t) = local { dates.insert(i64::from(seq), t.date_naive()); }
             let line = format!("[{when} {role} #{seq}] {body}\n\n");
             if cur.len() + line.len() > CHUNK_CHARS && !cur.is_empty() {
                 chunks.push((std::mem::take(&mut cur), cur_last));
@@ -6648,6 +6847,8 @@ fn cmd_episode_missing(max_sessions: usize, days: i64, idle_hours: i64, only_ses
             cur_last = seq;
         }
         if !cur.is_empty() { chunks.push((cur, cur_last)); }
+        // Again over the finished text: a password first recognised late was in clear before.
+        for (text, _) in &mut chunks { *text = names.apply(text); }
 
         for (i, (chunk, last_seq)) in chunks.iter().enumerate() {
             if total_out >= max_out {
@@ -6670,11 +6871,20 @@ fn cmd_episode_missing(max_sessions: usize, days: i64, idle_hours: i64, only_ses
                 let v = verify_evidence(&ep.evidence, &source_norm);
                 let mut fields = [ep.title, ep.symptom, ep.root_cause, ep.fix, ep.outcome, ep.lesson, ep.evidence, ep.topic];
                 let mut red = false;
-                for f in fields.iter_mut() { let (m, h) = redact_secrets(&pg_text(f), &known); *f = m; red |= h; }
-                let ids: Vec<String> = ep.identifiers.iter().map(|x| redact_secrets(&pg_text(x), &known).0).take(8).collect();
+                for f in fields.iter_mut() { let (m, h) = redact_secrets(&names.to_address(&pg_text(f)), &known); *f = m; red |= h; }
+                let ids: Vec<String> = ep.identifiers.iter().map(|x| redact_secrets(&names.to_address(&pg_text(x)), &known).0).take(8).collect();
+                let mut dead = supported_dead_ends(ep.dead_ends, &dates);
+                for d in &mut dead {
+                    for f in [&mut d.tried, &mut d.why, &mut d.instead, &mut d.when] {
+                        let (m, h) = redact_secrets(&names.to_address(&pg_text(f)), &known); *f = m; red |= h;
+                    }
+                }
                 if red { total_redacted += 1; }
+                total_dead += dead.len();
+                let tried = dead.iter().map(|d| d.tried.as_str()).collect::<Vec<_>>().join("\n");
+                let dead_json = serde_json::to_string(&dead)?;
                 let [title, symptom, root_cause, fix, outcome, lesson, evidence, topic] = fields;
-                let emb_text = format!("{title}\n{symptom}\n{root_cause}\n{fix}\n{lesson}");
+                let emb_text = format!("{title}\n{symptom}\n{root_cause}\n{fix}\n{lesson}\n{tried}");
                 let emb = embed_text(&http, &emb_text.chars().take(4000).collect::<String>()).ok().map(|e| vec_literal(&e));
                 let (sf, st) = (ep.seq_from.map(|x| x as i32), ep.seq_to.map(|x| x as i32));
                 let ts_range = pg.query_opt(
@@ -6685,10 +6895,10 @@ fn cmd_episode_missing(max_sessions: usize, days: i64, idle_hours: i64, only_ses
                 let emb_sql = emb.map(|l| format!("'{l}'::vector")).unwrap_or_else(|| "NULL".into());
                 pg.execute(&format!(
                     "INSERT INTO msg_episode(session_id, project, seq_from, seq_to, ts_from, ts_to, kind, topic, title,
-                        symptom, root_cause, fix, outcome, lesson, identifiers, evidence, verified, model, ver, summary_embedding)
-                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,{emb_sql})"),
+                        symptom, root_cause, fix, outcome, lesson, identifiers, evidence, verified, model, ver, dead_ends, summary_embedding)
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20::text::jsonb,{emb_sql})"),
                     &[&sid, &project, &sf, &st, &tf, &tt, &ep.kind, &topic, &title, &symptom, &root_cause, &fix,
-                      &outcome, &lesson, &ids, &evidence, &v, &model, &EPISODE_VER])?;
+                      &outcome, &lesson, &ids, &evidence, &v, &model, &EPISODE_VER, &dead_json])?;
                 *verified_count.entry(v).or_default() += 1;
                 stored += 1;
             }
@@ -6702,7 +6912,7 @@ fn cmd_episode_missing(max_sessions: usize, days: i64, idle_hours: i64, only_ses
                      &sid[..sid.len().min(8)], i + 1, chunks.len(), stored, out_tok);
         }
     }
-    println!("done. {total_eps} episode(s) stored, verified={verified_count:?}, redacted={total_redacted}, output_tokens={total_out}");
+    println!("done. {total_eps} episode(s) stored, {total_dead} dead end(s), verified={verified_count:?}, redacted={total_redacted}, output_tokens={total_out}");
     Ok(())
 }
 
@@ -6724,17 +6934,27 @@ fn pg_episode_leg(client: &mut postgres::Client, emb: &[f32], query: &str,
          u AS (SELECT id, min(dist) AS dist FROM (SELECT * FROM k UNION ALL SELECT * FROM f) x GROUP BY id)
          SELECT m.id, m.ts, m.project, m.session_id, m.role, m.tool_name,
                 '🧭 [事件] ' || e.title || ' — 真因:' || coalesce(nullif(e.root_cause,''),'?') ||
-                ' / 修法:' || coalesce(nullif(e.fix,''),'?') || ' / 結局:' || coalesce(nullif(e.outcome,''),'?') ||
-                ' / 教訓:' || coalesce(e.lesson,'') AS card, u.dist
+                ' / 修法:' || coalesce(nullif(e.fix,''),'?') AS card, u.dist,
+                ' / 結局:' || coalesce(nullif(e.outcome,''),'?') || ' / 教訓:' || coalesce(e.lesson,''),
+                e.dead_ends::text
          FROM u JOIN msg_episode e ON e.id = u.id
          JOIN LATERAL (SELECT * FROM msg mm WHERE mm.session_id = e.session_id
                          AND mm.seq >= coalesce(e.seq_from, 0) ORDER BY mm.seq LIMIT 1) m ON true
          WHERE ($1::text IS NULL OR e.project LIKE $1)
          ORDER BY u.dist LIMIT $2");
     let rows = client.query(&sql, &[&proj_like, &(limit as i64), &query])?;
-    Ok(rows.iter().map(|r| PgRow {
-        id: r.get(0), ts: r.get(1), project: r.get(2), session_id: r.get(3),
-        role: r.get(4), tool_name: r.get(5), content: r.get(6), score: r.get(7),
+    let today = Utc::now().date_naive();
+    Ok(rows.iter().map(|r| {
+        let (card, rest): (String, String) = (r.get(6), r.get(8));
+        let dead: Vec<DeadEnd> = serde_json::from_str(r.get(9)).unwrap_or_default();
+        // Before the ending: the reader sees only the first part of a row.
+        let dead = if dead.is_empty() { String::new() } else { format!(" / {}", dead_end_card(&dead, today)) };
+        let session_id: String = r.get(3);
+        let key = password_command(&dead, &session_id);
+        PgRow {
+            id: r.get(0), ts: r.get(1), project: r.get(2), session_id,
+            role: r.get(4), tool_name: r.get(5), content: format!("{card}{dead}{key}{rest}"), score: r.get(7),
+        }
     }).collect())
 }
 
@@ -6776,6 +6996,83 @@ mod episode_tests {
         assert!(h && t.contains("密碼:***") && !t.contains("abc12345"), "{t}");
         let (t, h) = redact_secrets("key 0123456789abcdef0123456789abcdef end", &[]);
         assert!(h && !t.contains("0123456789abcdef0123"), "{t}");
+    }
+
+    #[test]
+    fn the_whole_password_is_masked_not_its_core() {
+        let known = vec!["Core12345".to_string()];
+        let (t, _) = redact_secrets("改成 XyCore12345!,再用 **PreCore12345** 登入;Core12345。", &known);
+        assert_eq!(t, "改成 ***,再用 ******* 登入;***。");
+        assert!(!t.contains("Xy") && !t.contains("Pre") && !t.contains('!'), "{t}");
+    }
+
+    #[cfg(feature = "pg-backend")]
+    #[test]
+    fn each_password_gets_its_own_name_even_before_it_is_recognised() {
+        let known = vec!["Core12345".to_string()];
+        let text = "先試 zz-Hidden99 登入\na@b.com / OldCore12345x\na@b.com 換 zz-Hidden99\npassword: other-one1";
+        let mut n = SecretNames::new(&known);
+        n.learn(1, text);
+        n.learn(2, "struct Login { secret: String, token: std::string::String }");
+        let t = n.apply(text);
+        assert!(!t.contains("Core12345") && !t.contains("Hidden99") && !t.contains("Old") && !t.contains("other-one1"), "{t}");
+        let names: std::collections::HashSet<_> = n.names.iter().map(|x| x.label.clone()).collect();
+        assert_eq!(names.len(), 3, "{t}");
+    }
+
+    #[cfg(feature = "pg-backend")]
+    #[test]
+    fn a_card_carries_the_command_that_finds_the_password() {
+        let known = vec!["Core12345".to_string()];
+        let mut n = SecretNames::new(&known);
+        n.learn(10, &format!("{} OldCore12345 不對", "很長的輸出 ".repeat(50)));
+        n.learn(20, "a@b.com 換 NewCore12345!");
+        n.learn(30, &format!("{} NewCore12345! 登入成功", "很長的輸出 ".repeat(50)));
+        let label = n.names.iter().find(|x| x.secret == "NewCore12345!").unwrap().label.clone();
+        let instead = n.to_address(&label);
+        assert_eq!(instead, "〔密碼在 #20〕", "the short row that states it, not the long output");
+        let d = DeadEnd { tried: "用〔密碼在 #10〕登入".into(), why: "已過期".into(), instead, date: "2026-12-30".into(), ..Default::default() };
+        let card = dead_end_card(&[d], chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap());
+        assert_eq!(password_command(&card, "abc-1"), " 🔑 crs at abc-1 20", "{card}");
+        assert_eq!(password_command("❌ 別試(2026-12-30):找 msi — 沒有 ✅ 改用:msixbundle", "abc-1"), "");
+    }
+
+    #[cfg(feature = "pg-backend")]
+    #[test]
+    fn only_things_that_were_really_tried_are_kept() {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+        let dates = std::collections::HashMap::from([(7, day)]);
+        let d = |tried: &str, why: &str, seq| DeadEnd { tried: tried.into(), why: why.into(), seq, ..Default::default() };
+        let kept = supported_dead_ends(vec![
+            d("用 301 轉址", "POST 變成 GET", Some(7)),
+            d("考慮用安全模式清毒", "可能連不上", Some(7)),
+            d("用安全模式清毒", "僅評估未執行", Some(7)),
+            d("編造的", "沒有這一則", Some(99)),
+            d("沒有序號", "不知道哪裡", None),
+        ], &dates);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].date, "2026-12-30");
+    }
+
+    #[cfg(feature = "pg-backend")]
+    #[test]
+    fn an_old_failure_is_shown_as_worth_another_try() {
+        let de = |date: &str| DeadEnd { tried: "找 msi".into(), why: "沒有".into(), instead: "msixbundle".into(), date: date.into(), ..Default::default() };
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        assert!(dead_end_card(&[de("2026-12-30")], today).starts_with("❌ 別試(2026-12-30):找 msi — 沒有 ✅ 改用:msixbundle"));
+        assert!(dead_end_card(&[de("2026-06-01")], today).starts_with("⏳ 以前沒用,可能已改變(2026-06-01)"));
+        assert!(dead_end_card(&[de("2026-06-01"), de("2026-12-30")], today).starts_with("❌"), "newest first");
+    }
+
+    #[cfg(feature = "pg-backend")]
+    #[test]
+    fn commands_and_results_reach_the_extractor_short() {
+        let cmd = format!(r#"[TOOL_USE Bash] input={{"command":"{}","description":"查"}}"#, "x".repeat(5000));
+        let t = episode_line(&cmd).unwrap();
+        assert!(t.starts_with("〔指令 Bash〕查|xxx") && t.chars().count() < 400);
+        let t = episode_line(&format!("[TOOL_RESULT] \n{}Exit code 1", "y".repeat(5000))).unwrap();
+        assert!(t.ends_with("Exit code 1") && t.chars().count() < 600);
+        assert!(episode_line("[TOOL_USE Read] input={}").is_none());
     }
 
     #[test]
@@ -6835,6 +7132,8 @@ fn main() -> Result<()> {
         Cmd::ImportanceBackfill { limit, project_prefix } => cmd_importance_backfill(limit, project_prefix, true),
         Cmd::SkillInit => cmd_skill_init(),
         Cmd::SkillPublish { dir, visibility } => cmd_skill_publish(&dir, &visibility),
+        Cmd::At { session, seqs } => cmd_at(&session, &seqs),
+        #[cfg(feature = "pg-backend")]
         Cmd::SkillPhrases { name, phrases } => cmd_skill_phrases(&name, &phrases),
         Cmd::SkillSync { name } => cmd_skill_sync(name),
         Cmd::SkillGet { name, asset } => cmd_skill_get(&name, &asset),
