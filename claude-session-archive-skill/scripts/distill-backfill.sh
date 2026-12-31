@@ -66,12 +66,16 @@ trap 'rm -rf "$LOCK" 2>/dev/null' EXIT
 STATE="$HOME/claude-archive/distill-backfill.state"
 
 echo "=== $(date '+%F %T') distill-backfill CONTINUOUS (batch=$BATCH gap=${GAP}s watchdog=${WATCHDOG}s prefix=${CRS_DISTILL_PROJECT_PREFIX:-all}) ==="
-phase=new; empty_new=0; empty_old=0
+phase=new; empty_new=0; empty_old=0; round=0
 while true; do
   PHASE_ENV=()
+  # Counting the backlog reads the whole table; do it on 2 of every 40 batches (one per
+  # phase in split mode). In between the log shows pending=?.
+  [ $(( round % 40 )) -ge 2 ] && PHASE_ENV+=(CRS_DISTILL_NO_COUNT=1)
+  round=$(( round + 1 ))
   if [ -n "${CRS_DISTILL_SMALL_MODEL:-}" ]; then
-    if [ "$phase" = new ]; then PHASE_ENV=(CRS_DISTILL_AGE=new)
-    else PHASE_ENV=(CRS_DISTILL_AGE=old "CRS_DISTILL_MODEL=$CRS_DISTILL_SMALL_MODEL"); fi
+    if [ "$phase" = new ]; then PHASE_ENV+=(CRS_DISTILL_AGE=new)
+    else PHASE_ENV+=(CRS_DISTILL_AGE=old "CRS_DISTILL_MODEL=$CRS_DISTILL_SMALL_MODEL"); fi
   fi
   curl -s --max-time 4 http://localhost:11434/api/tags >/dev/null 2>&1 \
     || { echo "$(date '+%F %T') ollama down, exit (launchd KeepAlive will relaunch)"; exit 0; }

@@ -1005,7 +1005,7 @@ fn cmd_vsearch_since(
     let http = http_client()?;
     let qemb = embed_pg_query(&http, query)?;
     let lit = vec_literal(&qemb);
-    let near = nearest(&mut pg, "msg_emb_half_idx", "embedding", &lit);
+    let (near, only) = nearest(&mut pg, "msg_emb_dedup_idx", "embedding", &lit);
 
     let since = Utc::now() - chrono::Duration::hours(hours);
     let proj_pat = format!("%{}%", project);
@@ -1017,7 +1017,7 @@ fn cmd_vsearch_since(
          FROM msg
          WHERE project LIKE $1
            AND ts >= $2
-           AND embedding IS NOT NULL
+           AND embedding IS NOT NULL{only}
            AND length(content) BETWEEN $3 AND $4
            AND content NOT LIKE '[TOOL_RESULT]%'
            AND content NOT LIKE '[TOOL_USE%'
@@ -4017,7 +4017,7 @@ fn hnsw_candidates(dated: bool) -> i64 {
 /// `vector` form or it would scan the whole table. Checked once per process: restart
 /// `pgsearchd` after creating or dropping one.
 #[cfg(feature = "pg-backend")]
-fn nearest(client: &mut postgres::Client, index: &'static str, column: &str, lit: &str) -> String {
+fn nearest(client: &mut postgres::Client, index: &'static str, column: &str, lit: &str) -> (String, &'static str) {
     static KNOWN: std::sync::Mutex<Vec<(&'static str, bool)>> = std::sync::Mutex::new(Vec::new());
     let known = KNOWN.lock().ok().and_then(|k| k.iter().find(|(n, _)| *n == index).map(|(_, v)| *v));
     let half = known.unwrap_or_else(|| {
@@ -4029,7 +4029,29 @@ fn nearest(client: &mut postgres::Client, index: &'static str, column: &str, lit
     });
     // Control arm for measuring the 16-bit index against the full one.
     let half = half && std::env::var("CRS_FULL_INDEX").is_err();
-    nearest_sql(half, column, lit)
+    (nearest_sql(half, column, lit), if half { copies_clause(index) } else { "" })
+}
+
+/// The de-duplicated indexes leave out copies of a text beyond the 10th (identical vectors
+/// cut parts of an HNSW graph off). Without the same condition in the query the planner
+/// cannot use them.
+#[cfg(feature = "pg-backend")]
+fn copies_clause(index: &str) -> &'static str {
+    match index {
+        "msg_emb_dedup_idx" => " AND emb_dup IS NOT TRUE",
+        "msg_distilled_dedup_idx" => " AND d.emb_dup IS NOT TRUE",
+        _ => "",
+    }
+}
+
+/// Rows already marked as an extra copy need no summary of their own. Empty on a database
+/// that has no `emb_dup` column.
+#[cfg(feature = "pg-backend")]
+fn skip_extra_copies(client: &mut postgres::Client) -> &'static str {
+    let has = client.query_one(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('msg') AND attname = 'emb_dup' AND NOT attisdropped)", &[])
+        .map(|r| r.get::<_, bool>(0)).unwrap_or(false);
+    if has { " AND msg.emb_dup IS NOT TRUE" } else { "" }
 }
 
 #[cfg(feature = "pg-backend")]
@@ -4064,7 +4086,7 @@ fn pg_vec(client: &mut postgres::Client, http: &reqwest::blocking::Client, query
     let proj_like: Option<String> = project.map(|p| format!("%{}%", p));
     let dated = since.is_some() || until.is_some();
     let over_fetch = hnsw_candidates(dated);
-    let near = nearest(client, "msg_emb_half_idx", "embedding", &lit);
+    let (near, only) = nearest(client, "msg_emb_dedup_idx", "embedding", &lit);
     // ef_search: pgvector HNSW. Raise so HNSW returns up to over_fetch rows
     // (default 40 caps how many candidates the index walk surfaces). Plain
     // SET (not SET LOCAL) — we are not in a txn; SET persists on this pooled
@@ -4087,7 +4109,7 @@ fn pg_vec(client: &mut postgres::Client, http: &reqwest::blocking::Client, query
                  SELECT id, ts, project, session_id, role, tool_name, content,
                         {near} AS dist
                  FROM msg
-                 WHERE embedding IS NOT NULL
+                 WHERE embedding IS NOT NULL{only}
                    AND ($1::text IS NULL OR project LIKE $1)
                  ORDER BY {near}
                  LIMIT $2
@@ -4123,7 +4145,7 @@ fn pg_vec(client: &mut postgres::Client, http: &reqwest::blocking::Client, query
                  SELECT id, ts, project, session_id, role, tool_name, content,
                         {near} AS dist
                  FROM msg
-                 WHERE embedding IS NOT NULL
+                 WHERE embedding IS NOT NULL{only}
                    AND ($1::text IS NULL OR project LIKE $1)
                  ORDER BY {near}
                  LIMIT $2
@@ -4723,7 +4745,7 @@ fn cmd_distill_init() -> Result<()> {
     // an online index build on 2026-12-31. Any one of the indexes missing = run it all.
     let ready: bool = pg.query_one(
         "SELECT to_regclass('msg_distilled_orig') IS NOT NULL AND to_regclass('msg_distilled_tsv') IS NOT NULL
-            AND (to_regclass('msg_distilled_hnsw') IS NOT NULL OR to_regclass('msg_distilled_half_idx') IS NOT NULL)
+            AND (to_regclass('msg_distilled_hnsw') IS NOT NULL OR to_regclass('msg_distilled_dedup_idx') IS NOT NULL)
             AND COALESCE((SELECT relrowsecurity AND relforcerowsecurity FROM pg_class
                           WHERE oid = to_regclass('msg_distilled')), false)", &[])?.get(0);
     if !ready { pg.batch_execute(MSG_DISTILLED_DDL)?; }
@@ -4766,11 +4788,13 @@ fn cmd_distill_missing(workers: usize, limit: usize, project_prefix: Option<Stri
     // 2026-11-03 on the M4, 3B is ~3x faster but less faithful (similarity to the
     // source 0.833 vs 0.886), so the small model only gets rows search reaches
     // mostly through episodes and raw text. distill_model records which ran.
-    let prefix_clause = format!("{}{}", prefix_clause, distill_age_clause());
+    let prefix_clause = format!("{}{}{}", prefix_clause, distill_age_clause(), skip_extra_copies(&mut pg_connect()?));
     let model = distill_model();
 
-    // Scale context: how many rows still lack a distilled entry.
-    {
+    // Scale context: how many rows still lack a distilled entry. This reads the whole table
+    // (74 s at 1.1M rows), so the backfill loop asks for it only once in a while.
+    let count_first = std::env::var("CRS_DISTILL_NO_COUNT").is_err();
+    if count_first {
         let mut pg = pg_connect()?;
         let cnt_sql = format!(
             concat!("SELECT COUNT(*) FROM msg WHERE NOT EXISTS \
@@ -4815,7 +4839,11 @@ fn cmd_distill_missing(workers: usize, limit: usize, project_prefix: Option<Stri
             .filter(|(id, _)| !attempted.contains(id))
             .take(remaining)
             .collect();
-        if jobs.is_empty() { break; } // no fresh pending rows left
+        if jobs.is_empty() {
+            // Same line the count prints, so the loop still sees an empty queue and idles.
+            if !count_first && attempted.is_empty() { println!("distill-missing: 0 pending (nothing selected)"); }
+            break; // no fresh pending rows left
+        }
         for (id, _) in &jobs { attempted.insert(*id); }
 
         // Two kinds of "nothing came back" must be kept apart:
@@ -4974,7 +5002,7 @@ fn pg_distill_orient(client: &mut postgres::Client, http: &reqwest::blocking::Cl
     let lit = vec_literal(&emb);
     let proj_like: Option<String> = project.map(|p| format!("%{}%", p));
     let over_fetch = hnsw_candidates(dated);
-    let near = nearest(client, "msg_distilled_half_idx", "d.summary_embedding", &lit);
+    let (near, only) = nearest(client, "msg_distilled_dedup_idx", "d.summary_embedding", &lit);
     let ef = over_fetch.clamp(100, HNSW_EF_MAX);
     client.execute(&format!("SET hnsw.ef_search = {ef}"), &[]).ok();
     // Control arm for the 2026-10-27 measurement: 71% of distilled rows are tool
@@ -4985,7 +5013,7 @@ fn pg_distill_orient(client: &mut postgres::Client, http: &reqwest::blocking::Cl
         "WITH knn AS MATERIALIZED (
              SELECT d.original_id, {near} AS dist
              FROM msg_distilled d
-             WHERE d.summary_embedding IS NOT NULL
+             WHERE d.summary_embedding IS NOT NULL{only}
              ORDER BY {near}
              LIMIT $2
          )
@@ -6867,6 +6895,13 @@ mod search_query_tests {
     fn user_text_never_reaches_the_sql() {
         let b = parse_fts_bool("x'); DROP TABLE msg;-- OR y").unwrap_or(FtsBool { leaves: vec![], template: String::new(), has_not: false });
         assert!(!b.template.contains("DROP"));
+    }
+
+    #[test]
+    fn only_deduplicated_indexes_add_the_copies_condition() {
+        assert_eq!(copies_clause("msg_emb_dedup_idx"), " AND emb_dup IS NOT TRUE");
+        assert_eq!(copies_clause("msg_distilled_dedup_idx"), " AND d.emb_dup IS NOT TRUE");
+        assert_eq!(copies_clause("msg_emb_idx"), "");
     }
 
     #[test]
