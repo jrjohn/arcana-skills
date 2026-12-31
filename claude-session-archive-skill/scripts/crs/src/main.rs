@@ -1346,7 +1346,9 @@ fn flatten_content(rec: &Value) -> (String, Option<String>, String) {
                             let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             tool_name = Some(name.clone());
                             let input_str = serde_json::to_string(obj.get("input").unwrap_or(&Value::Null)).unwrap_or_default();
-                            parts.push(format!("[TOOL_USE {}] input={}", name, truncate_chars(&input_str, 4000)));
+                            // Kept whole since 2026-12-31 (was cut at 4,000 chars, unlike everything else a
+                            // session says); the ingest paths still cap a row at 200,000.
+                            parts.push(format!("[TOOL_USE {}] input={}", name, input_str));
                         }
                         "tool_result" => {
                             had_tool_result = true;
@@ -6915,6 +6917,16 @@ mod search_query_tests {
     fn user_text_never_reaches_the_sql() {
         let b = parse_fts_bool("x'); DROP TABLE msg;-- OR y").unwrap_or(FtsBool { leaves: vec![], template: String::new(), has_not: false });
         assert!(!b.template.contains("DROP"));
+    }
+
+    #[test]
+    fn a_long_command_is_stored_whole() {
+        let long = "x".repeat(50_000);
+        let rec = serde_json::json!({"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "name": "Write", "input": {"content": format!("{long}END")}}]}});
+        let (_, tool, text) = flatten_content(&rec);
+        assert_eq!(tool.as_deref(), Some("Write"));
+        assert!(text.len() > 50_000 && text.contains("xEND"));
     }
 
     #[test]
