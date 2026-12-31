@@ -184,11 +184,12 @@ enum Cmd {
         #[arg(long, default_value = "all")]
         visibility: String,
     },
-    /// Print stored rows in full by session id and row number, as cards give them. (pg-backend)
+    /// Print stored rows in full: `at <row id>` as search results give it, or
+    /// `at <session id> <number>…` as cards give it. (pg-backend)
     #[cfg(feature = "pg-backend")]
     At {
+        #[arg(value_name = "ROW_ID|SESSION")]
         session: String,
-        #[arg(required = true)]
         seqs: Vec<i32>,
     },
     /// Set the short questions a published skill answers; osearch compares each one
@@ -932,7 +933,7 @@ fn cmd_vsearch(query: &str, project: Option<&str>, limit: usize, no_img: bool) -
     // (工號/IP/hostname) still surfaces the exact-match row even when semantic
     // phrasing pulls a generic roster/list above it. ~150ms slower than pure vec.
     let (rows, _conn_ms, _q_ms, _src) = pg_search_dispatch("hybrid", query, project, limit, false, !no_img)?;
-    for r in &rows { println!("{}", fmt_pg_row(r, 200)); }
+    for r in &rows { println!("{}", fmt_hit(r, query, 300)); }
     Ok(())
 }
 
@@ -4250,6 +4251,89 @@ fn pg_hybrid(client: &mut postgres::Client, http: &reqwest::blocking::Client, qu
     Ok(merged)
 }
 
+/// What a question is made of, for finding it again inside a long message: words and
+/// numbers as they are, Chinese as pairs of characters. A word counts for more than a pair.
+#[cfg(feature = "pg-backend")]
+fn question_terms(query: &str) -> Vec<(String, f64)> {
+    const FILLER: &str = "的了是嗎呢吧啊哪什麼怎多少幾誰為有在和跟與請";
+    let low = query.to_lowercase();
+    let re = regex::Regex::new(r"[a-z0-9][a-z0-9._:/-]*[a-z0-9]|[\u{3400}-\u{9FFF}]+").expect("static regex");
+    let mut out: Vec<(String, f64)> = Vec::new();
+    let mut add = |t: String, w: f64| if !out.iter().any(|(x, _)| *x == t) { out.push((t, w)); };
+    for m in re.find_iter(&low) {
+        let t = m.as_str();
+        if t.is_ascii() { add(t.to_string(), 2.5); continue; }
+        let cs: Vec<char> = t.chars().collect();
+        for p in cs.windows(2).filter(|p| !p.iter().any(|c| FILLER.contains(*c))) { add(p.iter().collect(), 1.0); }
+    }
+    out
+}
+
+/// The parts of `content` that share most with the question, after a few words of its
+/// opening. Rows used to be cut at 200 characters from the start: on 2026-12-31 osearch
+/// ranked the right message in the top two for four questions out of four and showed the
+/// answer for one, because it stood further down.
+/// Returns the text and whether anything was left out.
+#[cfg(feature = "pg-backend")]
+fn best_excerpt(content: &str, query: &str, width: usize) -> (String, bool) {
+    const HEAD: usize = 40;
+    let flat: Vec<char> = content.split_whitespace().collect::<Vec<_>>().join(" ").chars().collect();
+    if flat.len() <= width + HEAD { return (flat.into_iter().collect(), false); }
+    // One char in, one char out, so positions in `low` are positions in `flat`.
+    let low: Vec<char> = flat.iter().map(|c| c.to_ascii_lowercase()).collect();
+    // Where each term stands. A term all over this message says little about which part.
+    let found: Vec<(Vec<usize>, usize, f64)> = question_terms(query).into_iter().filter_map(|(t, w)| {
+        let t: Vec<char> = t.chars().collect();
+        let at: Vec<usize> = low.windows(t.len()).enumerate().filter(|(_, x)| *x == t.as_slice()).map(|(i, _)| i).collect();
+        (!at.is_empty()).then(|| { let w = w / (1.0 + (at.len() as f64).ln()); (at, t.len(), w) })
+    }).collect();
+    // Two shorter parts rather than one: a message often names the thing in one place and
+    // gives its value in another. The second part is chosen for what the first lacks.
+    let part = width / 2;
+    let holds = |from: usize, (at, len, _): &(Vec<usize>, usize, f64)| {
+        at.get(at.partition_point(|x| *x < from)).is_some_and(|x| x + len <= from + part)
+    };
+    let pick = |seen: Option<usize>| -> (usize, f64) {
+        let score = |from: usize| -> f64 {
+            found.iter().filter(|f| holds(from, f) && !seen.is_some_and(|s| holds(s, f))).map(|f| f.2).sum()
+        };
+        let mut best = (0usize, score(0));
+        // Start a little before a term: what it is about usually comes first, its value after.
+        for x in found.iter().flat_map(|(at, _, _)| at) {
+            let from = x.saturating_sub(part / 5).min(flat.len() - part);
+            let sc = score(from);
+            if sc > best.1 + 1e-9 || (sc > best.1 - 1e-9 && from < best.0) { best = (from, sc); }
+        }
+        best
+    };
+    let first = pick(None).0;
+    let (second, gain) = pick(Some(first));
+    // Nothing left to add: let the first part run on instead.
+    let mut parts = if gain > 0.0 { vec![(first, first + part), (second, second + part)] } else { vec![(first, first + width)] };
+    parts.push((0, HEAD));
+    parts.sort_unstable();
+    let mut text = String::new();
+    let mut at = 0;
+    for (from, to) in parts {
+        let (from, to) = (from.max(at), to.min(flat.len()));
+        if from >= to { continue; }
+        if from > at { text.push_str(" … "); }
+        text.extend(&flat[from..to]);
+        at = to;
+    }
+    if at < flat.len() { text.push('…'); }
+    (text, true)
+}
+
+/// A search result row: the part that answers the question, and how to read the rest.
+#[cfg(feature = "pg-backend")]
+fn fmt_hit(r: &PgRow, query: &str, width: usize) -> String {
+    let (text, cut) = best_excerpt(&r.content, query, width);
+    let mut shown = r.clone();
+    shown.content = match r.id { Some(id) if cut && id > 0 => format!("{text} 〔全文 crs at {id}〕"), _ => text };
+    fmt_pg_row(&shown, usize::MAX)
+}
+
 #[cfg(feature = "pg-backend")]
 fn fmt_pg_row(r: &PgRow, snippet: usize) -> String {
     let body: String = r.content.chars().take(snippet).collect::<String>().replace('\n', " ").replace('\t', " ");
@@ -5463,9 +5547,13 @@ fn cmd_osearch(query: &str, project: Option<&str>, limit: usize, no_img: bool, w
         let prefix = if with_id {
             format!("id={} sid={} ", row.id.unwrap_or(-1), row.session_id.chars().take(8).collect::<String>())
         } else { String::new() };
-        // A card with dead ends is worth its length: cut at 200 it would lose them.
-        let width = if row.content.starts_with("🧭 [事件]") && (row.content.contains("❌ 別試") || row.content.contains("⏳ 以前沒用")) { 700 } else { 200 };
-        println!("{}[{}] {}", prefix, tag, fmt_pg_row(row, width));
+        // A card is already a summary, read from the top; one with dead ends is worth its length.
+        let line = if row.content.starts_with("🧭 [事件]") {
+            fmt_pg_row(row, if row.content.contains("❌ 別試") || row.content.contains("⏳ 以前沒用") { 700 } else { 200 })
+        } else {
+            fmt_hit(row, text, if for_prompt { 200 } else { 300 })
+        };
+        println!("{prefix}[{tag}] {line}");
     }
     eprintln!("\n# osearch(RRF): pin={} recall={} orient={} → {} fused, top {} shown",
         r.pin_n, r.recall_n, r.orient_n, r.fused_n, r.ranked.len());
@@ -6757,8 +6845,13 @@ fn cmd_episode_init() -> Result<()> {
 #[cfg(feature = "pg-backend")]
 fn cmd_at(session: &str, seqs: &[i32]) -> Result<()> {
     let mut pg = pg_connect()?;
-    let rows = pg.query("SELECT seq, ts, role, content FROM msg WHERE session_id = $1 AND seq = ANY($2) ORDER BY seq",
-                        &[&session, &seqs])?;
+    let rows = if seqs.is_empty() {
+        let id: i64 = session.parse().context("give a row id, or a session id and row numbers")?;
+        pg.query("SELECT seq, ts, role, content FROM msg WHERE id = $1", &[&id])?
+    } else {
+        pg.query("SELECT seq, ts, role, content FROM msg WHERE session_id = $1 AND seq = ANY($2) ORDER BY seq",
+                 &[&session, &seqs])?
+    };
     if rows.is_empty() { bail!("no such row: {session} {seqs:?}"); }
     for r in &rows {
         let ts: Option<chrono::DateTime<Utc>> = r.get(1);
@@ -7018,6 +7111,27 @@ mod episode_tests {
         assert!(!t.contains("Core12345") && !t.contains("Hidden99") && !t.contains("Old") && !t.contains("other-one1"), "{t}");
         let names: std::collections::HashSet<_> = n.names.iter().map(|x| x.label.clone()).collect();
         assert_eq!(names.len(), 3, "{t}");
+    }
+
+    #[cfg(feature = "pg-backend")]
+    #[test]
+    fn excerpt_shows_the_part_that_answers() {
+        let filler = "先看一下目前的狀況,再決定下一步怎麼做。".repeat(60);
+        let doc = format!("今天的進度\n{filler}\n這台電腦的網卡號碼 MAC 是 aa:bb:cc:dd:ee:ff,已經鎖住。\n{filler}");
+        let (t, cut) = best_excerpt(&doc, "那台電腦的網卡號碼 MAC 是多少", 200);
+        assert!(cut && t.contains("aa:bb:cc:dd:ee:ff") && t.starts_with("今天的進度"), "{t}");
+        assert!(t.chars().count() < 260, "{}", t.chars().count());
+        // Named at the top, value further down: both are shown.
+        let two = format!("訊息通知用的 Chrome 埠號 9334\n{filler}\n坑:Host 標頭要帶 port 否則連不上\n{filler}");
+        let t = best_excerpt(&two, "訊息通知用的 Chrome port", 200).0;
+        assert!(t.contains("9334") && t.contains("要帶 port"), "{t}");
+        // Nothing in common: the opening, as before. Short text: all of it, unmarked.
+        assert!(best_excerpt(&doc, "zzqq", 200).0.starts_with("今天的進度 先看"));
+        assert_eq!(best_excerpt("短短\n一句", "一句", 200), ("短短 一句".to_string(), false));
+        // Characters whose lower case is longer must not shift positions.
+        let odd = format!("{}{}密碼在這裡{}", "İ".repeat(300), "x ".repeat(100), "y ".repeat(300));
+        assert!(best_excerpt(&odd, "密碼", 200).0.contains("密碼在這裡"));
+        assert!(!best_excerpt("", "密碼", 200).1);
     }
 
     #[cfg(feature = "pg-backend")]

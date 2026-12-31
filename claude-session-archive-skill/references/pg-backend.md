@@ -526,6 +526,8 @@ Client side:
 
 Passwords: each one is given a name before the transcript is sent (`SecretNames`), and the stored card has the address of the shortest row that states it, plus the command that prints that row: `crs at <session_id> <seq>`. Put the core of any shared password in `~/.config/crs/secret-literals.txt` (0600); the whole word around it is masked.
 
+Long rows: osearch and vsearch show 40 characters of the opening, then the two parts of the message that share most with the question (`best_excerpt`), and `crs at <row id>` when anything was left out. Until 2026-12-31 rows were cut at 200 characters from the start: on four questions osearch had the right message in the top ten every time and showed the answer in none; now in all four. Ranking is unchanged.
+
 osearch shows the best card first when its distance is below 0.34 (`CRS_CARD_FIRST=0` turns it off). 37 incidents, k=10: MRR 0.608 → 0.753, success 0.811 → 0.838.
 
 `episode_state(session_id, seq_done)` records how far each session has been read, so a session that continues later only sends its new part.
