@@ -258,6 +258,9 @@ enum Cmd {
         /// Cards already listed in this file are skipped; the ones printed are added to it
         #[arg(long)]
         seen: Option<std::path::PathBuf>,
+        /// Give up after this many seconds with exit code 124 (0 = never)
+        #[arg(long, default_value_t = 0)]
+        timeout: u64,
     },
     /// Count recent episode cards and flag any that still seem to show a password.
     /// Prints counts and card ids only, never the text; exit code 3 if any is flagged. (pg-backend)
@@ -7381,7 +7384,16 @@ fn main() -> Result<()> {
         Cmd::SkillSuggest { min_count, min_days, radius, covered, days } =>
             cmd_skill_suggest(min_count, min_days, radius, covered, days),
         #[cfg(feature = "pg-backend")]
-        Cmd::CardNear { text, max, limit, seen } => cmd_card_near(&text, max, limit, seen.as_deref()),
+        Cmd::CardNear { text, max, limit, seen, timeout } => {
+            // In here because Windows has no `timeout` command a hook could wrap this in.
+            if timeout > 0 {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(timeout));
+                    std::process::exit(124);
+                });
+            }
+            cmd_card_near(&text, max, limit, seen.as_deref())
+        }
         #[cfg(feature = "pg-backend")]
         Cmd::EpisodeCheck { hours } => cmd_episode_check(hours),
         #[cfg(feature = "pg-backend")]
