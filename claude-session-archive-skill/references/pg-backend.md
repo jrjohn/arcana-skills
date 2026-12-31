@@ -553,3 +553,14 @@ CREATE INDEX CONCURRENTLY msg_emb_half_idx ON msg
 - Upgrade every client to v1.36.0 first: older ones run table-locking DDL every 15 minutes.
 - Restart `pgsearchd` afterwards: it checks for the index once per process.
 - Drop the full-size index only after every client is on v1.36.0; older ones have no other.
+
+### Two small indexes for the 15-minute jobs
+
+Without them, "which rows still need an embedding" and "which rows carry an image" each read
+the whole table (74 to 109s on 1M rows), every 15 minutes, and slow every search meanwhile.
+
+```sql
+CREATE INDEX CONCURRENTLY msg_embed_pending ON msg(id)
+  WHERE embedding IS NULL AND length(content) >= 5 AND role IN ('user', 'assistant');
+CREATE INDEX CONCURRENTLY msg_has_image ON msg(id) WHERE content LIKE '%[IMG:%';
+```

@@ -5467,7 +5467,7 @@ fn importance_of(role: &str, tool_name: Option<&str>, content: &str) -> i16 {
 }
 
 #[cfg(feature = "pg-backend")]
-fn cmd_importance_backfill(limit: usize, project_prefix: Option<String>) -> Result<()> {
+fn cmd_importance_backfill(limit: usize, project_prefix: Option<String>, report: bool) -> Result<()> {
     let mut pg = pg_connect()?;
     // Look before altering: `IF NOT EXISTS` still takes the table lock first. This runs
     // every 15 minutes, so each run made every search queue behind any slow statement
@@ -5524,10 +5524,13 @@ fn cmd_importance_backfill(limit: usize, project_prefix: Option<String>) -> Resu
         eprintln!("  scored {done} rows ({:.1}s)", t0.elapsed().as_secs_f64());
         if rows.len() < take { break; }
     }
+    println!("importance-backfill: scored {done} rows in {:.1}s", t0.elapsed().as_secs_f64());
+    // The breakdown reads the whole table, so only when someone runs this by hand,
+    // not after every 15-minute build.
+    if !report { return Ok(()); }
     let dist = pg.query(
         "SELECT COALESCE(importance,0)::int AS s, count(*) FROM msg WHERE importance IS NOT NULL \
          GROUP BY 1 ORDER BY 1 DESC", &[])?;
-    println!("importance-backfill: scored {done} rows in {:.1}s", t0.elapsed().as_secs_f64());
     for r in &dist {
         let s: i32 = r.get(0);
         let n: i64 = r.get(1);
@@ -6698,7 +6701,7 @@ fn main() -> Result<()> {
             let r = cmd_build(no_embed, no_refresh, workers, project_prefix.clone());
             #[cfg(feature = "pg-backend")]
             if r.is_ok() {
-                if let Err(e) = cmd_importance_backfill(0, project_prefix) {
+                if let Err(e) = cmd_importance_backfill(0, project_prefix, false) {
                     eprintln!("(importance warning: {})", e);
                 }
             }
@@ -6716,7 +6719,7 @@ fn main() -> Result<()> {
         Cmd::EmbedText { text } => cmd_embed_text(&text),
         #[cfg(feature = "pg-backend")]
         Cmd::DistillInit => cmd_distill_init(),
-        Cmd::ImportanceBackfill { limit, project_prefix } => cmd_importance_backfill(limit, project_prefix),
+        Cmd::ImportanceBackfill { limit, project_prefix } => cmd_importance_backfill(limit, project_prefix, true),
         Cmd::SkillInit => cmd_skill_init(),
         Cmd::SkillPublish { dir, visibility } => cmd_skill_publish(&dir, &visibility),
         Cmd::SkillSync { name } => cmd_skill_sync(name),
