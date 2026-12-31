@@ -278,12 +278,13 @@ CREATE TABLE skill_asset (            -- large / binary files, fetched on demand
 );
 -- Usage:
 --   crs skill-publish ~/.claude/skills/<name>     # git → PG
+--   crs skill-phrases <name> "<question>" …       # what people ask; osearch matches the closest
 --   crs skill-sync [name]                         # PG → ~/.claude/skill-library (sha-gated)
 --   crs skill-get <name> --asset templates/x.docx # one large file, on demand
 -- skill-sync writes to ~/.claude/skill-library, deliberately NOT ~/.claude/skills:
 -- a synced skill must not silently rejoin the always-loaded description list
 -- (14,528 chars for 35 skills) that publishing to PG exists to relieve. osearch
--- prints a `📌 現成 SOP` pointer when a skill is within distance 0.62 — a pointer
+-- prints a `📌 現成 SOP` pointer when a skill (or one of its phrases) is within distance 0.36 — a pointer
 -- only; nothing is fetched or executed automatically, and sha256 is verified on
 -- every fetch with `..`/absolute paths refused.
 
@@ -521,6 +522,14 @@ Client side:
 | `evidence`, `verified` | a quote and whether it is really in the transcript (`exact` / `partial` / `missing`) |
 | `summary_embedding`, `summary_tsv` | the osearch episode leg |
 
+`dead_ends` (JSONB, ver 2) = what was really tried and failed: `tried`, `why`, `instead`, `when`, `seq`, `date`. The extractor now also reads commands and shortened results, about twice the input. Rows must point at a real `seq`; after 90 days the card says "may have changed" instead of "don't". A database made before ver 2 needs one `crs episode-missing --dry-run` to add the column, or the episode leg returns nothing.
+
+Passwords: each one is given a name before the transcript is sent (`SecretNames`), and the stored card has the address of the shortest row that states it, plus the command that prints that row: `crs at <session_id> <seq>`. Put the core of any shared password in `~/.config/crs/secret-literals.txt` (0600); the whole word around it is masked.
+
+Long rows: osearch and vsearch show 40 characters of the opening, then the two parts of the message that share most with the question (`best_excerpt`), and `crs at <row id>` when anything was left out. Until 2026-12-31 rows were cut at 200 characters from the start: on four questions osearch had the right message in the top ten every time and showed the answer in none; now in all four. Ranking is unchanged.
+
+osearch shows the best card first when its distance is below 0.34 (`CRS_CARD_FIRST=0` turns it off). 37 incidents, k=10: MRR 0.608 → 0.753, success 0.811 → 0.838.
+
 `episode_state(session_id, seq_done)` records how far each session has been read, so a session that continues later only sends its new part.
 
 ```bash
@@ -532,3 +541,62 @@ crs episode-missing --max-sessions 30 --days 90 --project-prefix=-Users-$(id -un
 Env: `CRS_EPISODE_MODEL` (default `sonnet`), `CRS_EPISODE_MAX_OUTPUT` (output-token budget per run, default 200000), `CRS_EPISODE_TIMEOUT` (per call, default 900s), `CRS_CLAUDE_BIN`.
 `claude -p` is run in an empty temp directory with `--no-session-persistence` and `--setting-sources project`: no user hooks, no tools, and no transcript — otherwise the extraction itself would be archived and become next night's input.
 A failed call (`is_error`, timeout, non-JSON) leaves `seq_done` untouched; the session is retried the next night.
+
+## Smaller vector indexes (`halfvec`, capped copies, v1.36.0)
+
+An HNSW search jumps to about a thousand scattered pages. Once the index no longer fits in
+memory those jumps hit the disk (measured: 40% of `msg_distilled_hnsw` page reads missed
+shared buffers). Two changes shrink it to about a third: 16-bit numbers, and at most 10
+copies of one text.
+
+**Why cap copies.** 13% of embedded rows repeated an earlier text, one of them 7,282 times
+("no output", "ok"). Identical vectors link only to each other, so parts of the graph become
+unreachable at any `ef_search` (pgvector issue #1094). In a test with 80 heavily repeated
+texts and 317 queries, the nearest text was missed 34 times with every copy indexed, 19 with
+`m=24, ef_construction=200`, and 0 with at most 10 copies. No row is deleted; word search
+still finds every copy.
+
+```sql
+SET statement_timeout = 0; SET deadlock_timeout = '1h';   -- lose no build to a short DDL
+SET maintenance_work_mem = '2GB'; SET max_parallel_maintenance_workers = 1;
+ALTER TABLE msg ADD COLUMN emb_dup boolean;               -- set lock_timeout, retry
+-- mark copies 11 and up, 1,000 ids per transaction:
+--   row_number() OVER (PARTITION BY md5(content) ORDER BY id) > 10, embedding IS NOT NULL
+CREATE INDEX CONCURRENTLY msg_emb_text_idx ON msg (md5(content))
+  WHERE embedding IS NOT NULL AND emb_dup IS NOT TRUE;    -- the trigger's lookup
+CREATE FUNCTION msg_cap_copies() RETURNS trigger LANGUAGE plpgsql AS $f$
+BEGIN
+  IF NEW.embedding IS NOT NULL AND NEW.emb_dup IS NOT TRUE AND (SELECT count(*) FROM (
+       SELECT 1 FROM msg WHERE md5(content) = md5(NEW.content) AND embedding IS NOT NULL
+          AND emb_dup IS NOT TRUE AND id <> NEW.id LIMIT 10) c) >= 10 THEN
+    NEW.emb_dup := true;
+  END IF;
+  RETURN NEW;
+END $f$;
+CREATE TRIGGER msg_cap_copies_biu BEFORE INSERT OR UPDATE OF embedding ON msg
+  FOR EACH ROW EXECUTE FUNCTION msg_cap_copies();
+CREATE INDEX CONCURRENTLY msg_emb_dedup_idx ON msg
+  USING hnsw ((embedding::halfvec(1024)) halfvec_cosine_ops) WHERE emb_dup IS NOT TRUE;
+```
+
+`msg_distilled` gets the same with `distill_text` / `summary_embedding`, the trigger on
+`INSERT OR UPDATE OF summary_embedding, distill_text`, and the index `msg_distilled_dedup_idx`.
+
+- Run it one at a time, on an idle host. A failed build leaves an invalid index: drop it.
+  Marking wakes autovacuum, and the next index build waits for it to finish.
+- Upgrade every client to v1.36.0 first: older ones run table-locking DDL every 15 minutes.
+- Restart `pgsearchd` afterwards: it checks for the index once per process.
+- Measuring: `osearch-eval` asks the running `pgsearchd`. To compare two builds, start each
+  daemon under its own `HOME`, and check `pg_stat_user_indexes.idx_scan` moved.
+- Drop the full-size index only after every client is on v1.36.0; older ones have no other.
+
+### Two small indexes for the 15-minute jobs
+
+Without them, "which rows still need an embedding" and "which rows carry an image" each read
+the whole table (74 to 109s on 1M rows), every 15 minutes, and slow every search meanwhile.
+
+```sql
+CREATE INDEX CONCURRENTLY msg_embed_pending ON msg(id)
+  WHERE embedding IS NULL AND length(content) >= 5 AND role IN ('user', 'assistant');
+CREATE INDEX CONCURRENTLY msg_has_image ON msg(id) WHERE content LIKE '%[IMG:%';
+```

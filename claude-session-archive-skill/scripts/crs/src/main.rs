@@ -184,6 +184,24 @@ enum Cmd {
         #[arg(long, default_value = "all")]
         visibility: String,
     },
+    /// Print stored rows in full: `at <row id>` as search results give it, or
+    /// `at <session id> <number>…` as cards give it. (pg-backend)
+    #[cfg(feature = "pg-backend")]
+    At {
+        #[arg(value_name = "ROW_ID|SESSION")]
+        session: String,
+        seqs: Vec<i32>,
+    },
+    /// Set the short questions a published skill answers; osearch compares each one
+    /// with what was asked. Replaces the skill's previous set. (pg-backend)
+    #[cfg(feature = "pg-backend")]
+    SkillPhrases {
+        /// Published skill name
+        name: String,
+        /// One question per argument, worded the way people ask it
+        #[arg(required = true)]
+        phrases: Vec<String>,
+    },
     /// Fetch published skills into ~/.claude/skill-library (sha-gated: unchanged
     /// skills are not re-downloaded). Never writes into ~/.claude/skills. (pg-backend)
     #[cfg(feature = "pg-backend")]
@@ -915,7 +933,7 @@ fn cmd_vsearch(query: &str, project: Option<&str>, limit: usize, no_img: bool) -
     // (工號/IP/hostname) still surfaces the exact-match row even when semantic
     // phrasing pulls a generic roster/list above it. ~150ms slower than pure vec.
     let (rows, _conn_ms, _q_ms, _src) = pg_search_dispatch("hybrid", query, project, limit, false, !no_img)?;
-    for r in &rows { println!("{}", fmt_pg_row(r, 200)); }
+    for r in &rows { println!("{}", fmt_hit(r, query, 300)); }
     Ok(())
 }
 
@@ -1005,6 +1023,7 @@ fn cmd_vsearch_since(
     let http = http_client()?;
     let qemb = embed_pg_query(&http, query)?;
     let lit = vec_literal(&qemb);
+    let (near, only) = nearest(&mut pg, "msg_emb_dedup_idx", "embedding", &lit);
 
     let since = Utc::now() - chrono::Duration::hours(hours);
     let proj_pat = format!("%{}%", project);
@@ -1012,18 +1031,18 @@ fn cmd_vsearch_since(
     let sql = format!(
         "SELECT ts, role, COALESCE(tool_name,'-') AS tool,
                 content,
-                embedding <=> '{lit}'::vector AS dist
+                {near} AS dist
          FROM msg
          WHERE project LIKE $1
            AND ts >= $2
-           AND embedding IS NOT NULL
+           AND embedding IS NOT NULL{only}
            AND length(content) BETWEEN $3 AND $4
            AND content NOT LIKE '[TOOL_RESULT]%'
            AND content NOT LIKE '[TOOL_USE%'
            AND content NOT LIKE '[THINKING%'
            AND content NOT LIKE '<%'
-           AND embedding <=> '{lit}'::vector <= $5
-         ORDER BY embedding <=> '{lit}'::vector
+           AND {near} <= $5
+         ORDER BY {near}
          LIMIT $6"
     );
     let rows = pg.query(
@@ -1345,7 +1364,9 @@ fn flatten_content(rec: &Value) -> (String, Option<String>, String) {
                             let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             tool_name = Some(name.clone());
                             let input_str = serde_json::to_string(obj.get("input").unwrap_or(&Value::Null)).unwrap_or_default();
-                            parts.push(format!("[TOOL_USE {}] input={}", name, truncate_chars(&input_str, 4000)));
+                            // Kept whole since 2026-12-31 (was cut at 4,000 chars, unlike everything else a
+                            // session says); the ingest paths still cap a row at 200,000.
+                            parts.push(format!("[TOOL_USE {}] input={}", name, input_str));
                         }
                         "tool_result" => {
                             had_tool_result = true;
@@ -3423,6 +3444,29 @@ fn embed_pg_query(client: &reqwest::blocking::Client, text: &str) -> Result<Vec<
     Ok(v)
 }
 
+/// One question and its vector, computed at most once however many legs ask for it: the
+/// first caller asks Ollama, the others wait for that answer. Until 2026-12-31 one osearch
+/// embedded the same sentence four times.
+#[cfg(feature = "pg-backend")]
+struct QueryVec<'a> { text: &'a str, cell: std::sync::OnceLock<Option<Vec<f32>>> }
+
+#[cfg(feature = "pg-backend")]
+impl<'a> QueryVec<'a> {
+    fn new(text: &'a str) -> Self { Self { text, cell: std::sync::OnceLock::new() } }
+    /// None when Ollama could not answer; the word-search leg still works then.
+    fn vec(&self) -> Option<&[f32]> { self.vec_with(|t| embed_pg_query(&http_client()?, t)) }
+    fn vec_with(&self, embed: impl FnOnce(&str) -> Result<Vec<f32>>) -> Option<&[f32]> {
+        self.cell.get_or_init(|| embed(self.text).map_err(|e| eprintln!("  (embedding failed: {e})")).ok()).as_deref()
+    }
+}
+
+/// A query vector sent over the socket; None unless it is exactly the expected size.
+#[cfg(feature = "pg-backend")]
+fn vec_from_json(v: Option<&serde_json::Value>) -> Option<Vec<f32>> {
+    let v: Vec<f32> = v?.as_array()?.iter().map(|x| x.as_f64().map(|f| f as f32)).collect::<Option<_>>()?;
+    (v.len() == PG_VEC_DIM && v.iter().all(|f| f.is_finite())).then_some(v)
+}
+
 #[cfg(feature = "pg-backend")]
 fn pg_connect() -> Result<postgres::Client> {
     // TLS via native-tls. Server cert must validate against system trust roots
@@ -3667,6 +3711,199 @@ struct PgRow {
     score: Option<f64>,
 }
 
+/// Boolean csearch on PG: `A AND B`, `A OR B`, `NOT C`, parentheses, "quoted group".
+/// PG's `plainto_tsquery` has no operators — it read OR as one more word the row had
+/// to contain, so `x OR ACME` returned nothing while `ACME` alone filled the page
+/// (found 2026-12-31). Returns None when the query uses no uppercase operator, or does
+/// not parse, or would only exclude: those keep the plain every-word-must-match path.
+#[cfg(feature = "pg-backend")]
+#[derive(Debug, PartialEq)]
+enum FtsTok { Open, Close, And, Or, Not, Leaf(String) }
+
+#[cfg(feature = "pg-backend")]
+struct FtsBool { leaves: Vec<String>, template: String, has_not: bool }
+
+#[cfg(feature = "pg-backend")]
+fn fts_tokens(query: &str) -> Vec<FtsTok> {
+    fn flush(word: &mut String, out: &mut Vec<FtsTok>) {
+        if word.is_empty() { return; }
+        out.push(match word.as_str() {
+            "AND" => FtsTok::And, "OR" => FtsTok::Or, "NOT" => FtsTok::Not,
+            _ => FtsTok::Leaf(word.clone()),
+        });
+        word.clear();
+    }
+    let (mut out, mut word) = (Vec::new(), String::new());
+    let mut chars = query.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                flush(&mut word, &mut out);
+                let quoted: String = chars.by_ref().take_while(|&q| q != '"').collect();
+                if !quoted.trim().is_empty() { out.push(FtsTok::Leaf(quoted)); }
+            }
+            '(' => { flush(&mut word, &mut out); out.push(FtsTok::Open); }
+            ')' => { flush(&mut word, &mut out); out.push(FtsTok::Close); }
+            c if c.is_whitespace() => flush(&mut word, &mut out),
+            c => word.push(c),
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
+#[cfg(feature = "pg-backend")]
+fn parse_fts_bool(query: &str) -> Option<FtsBool> {
+    // Each parser returns (template, matches_something): the flag is false for a
+    // purely negative expression, which would make the index walk every row.
+    fn or(t: &[FtsTok], i: &mut usize, leaves: &mut Vec<String>) -> Option<(String, bool)> {
+        let (mut sql, mut positive) = and(t, i, leaves)?;
+        while t.get(*i) == Some(&FtsTok::Or) {
+            *i += 1;
+            let (rhs, p) = and(t, i, leaves)?;
+            sql = format!("({sql} || {rhs})");
+            positive = positive && p;
+        }
+        Some((sql, positive))
+    }
+    fn and(t: &[FtsTok], i: &mut usize, leaves: &mut Vec<String>) -> Option<(String, bool)> {
+        let (mut sql, mut positive) = unary(t, i, leaves)?;
+        loop {
+            match t.get(*i) {
+                Some(FtsTok::And) => *i += 1,
+                Some(FtsTok::Not | FtsTok::Open | FtsTok::Leaf(_)) => {}
+                _ => return Some((sql, positive)),
+            }
+            let (rhs, p) = unary(t, i, leaves)?;
+            sql = format!("({sql} && {rhs})");
+            positive = positive || p;
+        }
+    }
+    fn unary(t: &[FtsTok], i: &mut usize, leaves: &mut Vec<String>) -> Option<(String, bool)> {
+        let tok = t.get(*i)?;
+        *i += 1;
+        match tok {
+            FtsTok::Not => { let (sql, _) = unary(t, i, leaves)?; Some((format!("(!! {sql})"), false)) }
+            FtsTok::Open => {
+                let inner = or(t, i, leaves)?;
+                if t.get(*i) != Some(&FtsTok::Close) { return None; }
+                *i += 1;
+                Some(inner)
+            }
+            FtsTok::Leaf(w) => {
+                leaves.push(w.clone());
+                Some((format!("plainto_tsquery('@CFG@', ($1::text[])[{}])", leaves.len()), true))
+            }
+            _ => None,
+        }
+    }
+    let toks = fts_tokens(query);
+    if !toks.iter().any(|t| matches!(t, FtsTok::And | FtsTok::Or | FtsTok::Not)) { return None; }
+    let (mut i, mut leaves) = (0, Vec::new());
+    let (template, positive) = or(&toks, &mut i, &mut leaves)?;
+    if i != toks.len() || !positive { return None; }
+    let has_not = toks.contains(&FtsTok::Not);
+    Some(FtsBool { leaves, template, has_not })
+}
+
+/// One lexeme as tsquery text. Quoted, so `:`, `&`, `!` inside it are not operators.
+#[cfg(feature = "pg-backend")]
+fn tsquery_literal(lexeme: &str) -> String {
+    format!("'{}'", lexeme.replace('\\', "\\\\").replace('\'', "''"))
+}
+
+#[cfg(feature = "pg-backend")]
+fn has_cjk(s: &str) -> bool {
+    s.chars().any(|c| matches!(c as u32, 0x3400..=0x9FFF | 0xF900..=0xFAFF))
+}
+
+/// osearch's pin leg. A whole question almost never has every word in one message, so
+/// the strict leg returned 0 rows on all six real questions replayed against it and
+/// osearch ran on meaning alone. When strict finds too little, keep only the RARE words
+/// of the question (rarity from PG's own column statistics — no extra table, no LLM)
+/// and rank rows by how many of them they contain, rarer words counting more.
+#[cfg(feature = "pg-backend")]
+fn pg_pin(client: &mut postgres::Client, query: &str, project: Option<&str>, limit: usize, include_img: bool,
+          since: Option<chrono::DateTime<Utc>>, until: Option<chrono::DateTime<Utc>>) -> Result<Vec<PgRow>> {
+    const ENOUGH: usize = 5;
+    let mut rows = pg_fts(client, query, project, limit, include_img, since, until)?;
+    if rows.len() >= ENOUGH { return Ok(rows); }
+    let seen: std::collections::HashSet<Option<i64>> = rows.iter().map(|r| r.id).collect();
+    let relaxed = pg_fts_rare_words(client, query, project, limit, since, until)?;
+    rows.extend(relaxed.into_iter().filter(|r| !seen.contains(&r.id)));
+    rows.truncate(limit);
+    Ok(rows)
+}
+
+#[cfg(feature = "pg-backend")]
+fn pg_fts_rare_words(client: &mut postgres::Client, query: &str, project: Option<&str>, limit: usize,
+                     since: Option<chrono::DateTime<Utc>>, until: Option<chrono::DateTime<Utc>>) -> Result<Vec<PgRow>> {
+    const MAX_WORDS: usize = 6;
+    const COMMON: f32 = 0.01; // in more than 1% of messages: says nothing about this question
+    // High on purpose. "Newest N per word" pushes an old answer out as newer mentions of
+    // the word pile up; every match is read to sort by date anyway, so a low cap saves
+    // nothing. This only bounds the worst case.
+    const PER_WORD: i64 = 5000;
+    // CJK words come from the jieba side, everything else from the simple side — the
+    // same split the two indexes already have.
+    let words = client.query(
+        "WITH w AS (
+             SELECT 'simple' AS cfg, lexeme FROM unnest(to_tsvector('simple', $1))
+             UNION ALL
+             SELECT 'jiebacfg', lexeme FROM unnest(to_tsvector('jiebacfg', $1))
+         ), f AS (
+             SELECT CASE tablename WHEN 'msg' THEN 'simple' ELSE 'jiebacfg' END AS cfg,
+                    unnest(most_common_elems::text::text[]) AS lexeme, unnest(most_common_elem_freqs) AS freq
+             FROM pg_stats
+             WHERE schemaname = 'public'
+               AND ((tablename = 'msg' AND attname = 'content_tsv') OR (tablename = 'msg_jieba' AND attname = 'cj'))
+         )
+         SELECT w.cfg, w.lexeme, COALESCE(f.freq, 0)::real FROM w LEFT JOIN f USING (cfg, lexeme)", &[&query])?;
+    let mut picked: Vec<(String, String, f32)> = words.iter()
+        .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1), r.get::<_, f32>(2)))
+        .filter(|(cfg, w, freq)| (cfg == "jiebacfg") == has_cjk(w) && w.chars().count() >= 2 && *freq < COMMON)
+        .collect();
+    // Rarest first; between equally rare words the longer one is the more specific.
+    picked.sort_by(|a, b| a.2.total_cmp(&b.2).then(b.1.len().cmp(&a.1.len())));
+    picked.truncate(MAX_WORDS);
+    if picked.is_empty() { return Ok(Vec::new()); }
+    let lexemes: Vec<String> = picked.iter().map(|p| tsquery_literal(&p.1)).collect();
+    let legs: Vec<String> = picked.iter().enumerate().map(|(i, (cfg, _, freq))| {
+        let weight = (1.0 / f64::from(freq.max(0.0005))).ln();
+        // The words are already segmented, so they go in as tsquery literals: calling
+        // `plainto_tsquery('jiebacfg', …)` again would only repeat the segmentation.
+        // `id + 0` keeps the planner on the word index, not a backward primary-key walk.
+        let from = if cfg == "simple" {
+            format!("msg WHERE content_tsv @@ (($1::text[])[{}])::tsquery", i + 1)
+        } else {
+            format!("(SELECT id AS jid FROM msg_jieba WHERE cj @@ (($1::text[])[{}])::tsquery
+                      ORDER BY id + 0 DESC
+                      -- a date or project filter comes later: cutting here would hide old rows
+                      LIMIT CASE WHEN $2::text IS NULL AND $4::timestamptz IS NULL AND $5::timestamptz IS NULL THEN {PER_WORD} END) j JOIN msg ON msg.id = j.jid WHERE true", i + 1)
+        };
+        format!("(SELECT id, ts, {weight:.3}::float8 AS w FROM {from}
+                   AND role IN ('user', 'assistant')
+                   AND ($2::text IS NULL OR project LIKE $2)
+                   AND ($4::timestamptz IS NULL OR ts + interval '0' >= $4) AND ($5::timestamptz IS NULL OR ts + interval '0' <= $5)
+                 ORDER BY ts DESC LIMIT {PER_WORD})")
+    }).collect();
+    // One shared word is a coincidence once the question has three rare ones.
+    let min_words: i64 = if picked.len() >= 3 { 2 } else { 1 };
+    let sql = format!(
+        "WITH hit AS ({}),
+         best AS (SELECT id, max(ts) AS ts, sum(w) AS score FROM hit GROUP BY id
+                  HAVING count(*) >= {min_words} ORDER BY sum(w) DESC, max(ts) DESC LIMIT $3)
+         SELECT m.id, m.ts, m.project, m.session_id, m.role, m.tool_name, m.content
+         FROM best b JOIN msg m USING (id) ORDER BY b.score DESC, b.ts DESC", legs.join(" UNION ALL "));
+    let proj_like: Option<String> = project.map(|p| format!("%{p}%"));
+    let rows = client.query(&sql, &[&lexemes, &proj_like, &(limit as i64), &since, &until])?;
+    let mut contents = std::collections::HashSet::new();
+    Ok(rows.iter().map(|r| PgRow {
+        id: r.get(0), ts: r.get(1), project: r.get(2), session_id: r.get(3),
+        role: r.get(4), tool_name: r.get(5), content: r.get(6), score: None,
+    }).filter(|r| contents.insert(r.content.clone())).collect())
+}
+
 #[cfg(feature = "pg-backend")]
 fn pg_fts(client: &mut postgres::Client, query: &str, project: Option<&str>, limit: usize, include_img: bool,
           since: Option<chrono::DateTime<Utc>>, until: Option<chrono::DateTime<Utc>>) -> Result<Vec<PgRow>> {
@@ -3688,6 +3925,9 @@ fn pg_fts(client: &mut postgres::Client, query: &str, project: Option<&str>, lim
     // fast (newest 300 "interrupted" rows = 61 distinct contents), so keep >=4x margin
     // over that worst case: 20 candidates per requested row, never fewer than 400.
     let cap = ((limit * 20).max(400)) as i64;
+    // `ts + interval '0'` hides the date from the ts index on purpose. For one day the
+    // planner walked every message of that day and unpacked its text to look for the word
+    // (>25s for "昨天 …"); the word index first, then the date, takes milliseconds.
     let sql = if include_img {
         "WITH msg_cand AS MATERIALIZED (
              -- Candidates carry ONLY (id, ts). The old query carried full content through
@@ -3700,7 +3940,7 @@ fn pg_fts(client: &mut postgres::Client, query: &str, project: Option<&str>, lim
              WHERE content_tsv @@ plainto_tsquery('simple', $1)
                AND role IN ('user', 'assistant')
                AND ($2::text IS NULL OR project LIKE $2)
-               AND ($4::timestamptz IS NULL OR ts >= $4) AND ($5::timestamptz IS NULL OR ts <= $5)
+               AND ($4::timestamptz IS NULL OR ts + interval '0' >= $4) AND ($5::timestamptz IS NULL OR ts + interval '0' <= $5)
              UNION
              -- Split from the tsv leg so each side hits its own GIN index
              -- (msg_tsv_idx / msg_jieba_cj_idx); an OR here falls back to a Seq Scan.
@@ -3708,7 +3948,7 @@ fn pg_fts(client: &mut postgres::Client, query: &str, project: Option<&str>, lim
              WHERE id IN (SELECT id FROM msg_jieba WHERE cj @@ plainto_tsquery('jiebacfg', $1))
                AND role IN ('user', 'assistant')
                AND ($2::text IS NULL OR project LIKE $2)
-               AND ($4::timestamptz IS NULL OR ts >= $4) AND ($5::timestamptz IS NULL OR ts <= $5)
+               AND ($4::timestamptz IS NULL OR ts + interval '0' >= $4) AND ($5::timestamptz IS NULL OR ts + interval '0' <= $5)
          ),
          msg_recent AS (
              SELECT m.id, m.ts, m.project, m.session_id, m.role, m.tool_name, m.content
@@ -3720,7 +3960,7 @@ fn pg_fts(client: &mut postgres::Client, query: &str, project: Option<&str>, lim
              FROM image_ocr
              WHERE content_tsv @@ plainto_tsquery('simple', $1)
                AND ($2::text IS NULL OR project LIKE $2)
-               AND ($4::timestamptz IS NULL OR ts >= $4) AND ($5::timestamptz IS NULL OR ts <= $5)
+               AND ($4::timestamptz IS NULL OR ts + interval '0' >= $4) AND ($5::timestamptz IS NULL OR ts + interval '0' <= $5)
          ),
          hits AS (
              SELECT * FROM msg_recent
@@ -3746,7 +3986,7 @@ fn pg_fts(client: &mut postgres::Client, query: &str, project: Option<&str>, lim
              WHERE content_tsv @@ plainto_tsquery('simple', $1)
                AND role IN ('user', 'assistant')
                AND ($2::text IS NULL OR project LIKE $2)
-               AND ($4::timestamptz IS NULL OR ts >= $4) AND ($5::timestamptz IS NULL OR ts <= $5)
+               AND ($4::timestamptz IS NULL OR ts + interval '0' >= $4) AND ($5::timestamptz IS NULL OR ts + interval '0' <= $5)
              UNION
              -- Split from the tsv leg so each side hits its own GIN index
              -- (msg_tsv_idx / msg_jieba_cj_idx); an OR here falls back to a Seq Scan.
@@ -3754,7 +3994,7 @@ fn pg_fts(client: &mut postgres::Client, query: &str, project: Option<&str>, lim
              WHERE id IN (SELECT id FROM msg_jieba WHERE cj @@ plainto_tsquery('jiebacfg', $1))
                AND role IN ('user', 'assistant')
                AND ($2::text IS NULL OR project LIKE $2)
-               AND ($4::timestamptz IS NULL OR ts >= $4) AND ($5::timestamptz IS NULL OR ts <= $5)
+               AND ($4::timestamptz IS NULL OR ts + interval '0' >= $4) AND ($5::timestamptz IS NULL OR ts + interval '0' <= $5)
          ),
          hits AS (
              SELECT m.id, m.ts, m.project, m.session_id, m.role, m.tool_name, m.content
@@ -3768,7 +4008,24 @@ fn pg_fts(client: &mut postgres::Client, query: &str, project: Option<&str>, lim
          SELECT id, ts, project, session_id, role, tool_name, content
          FROM deduped ORDER BY ts DESC LIMIT $3"
     };
-    let rows = client.query(sql, &[&query, &proj_like, &(limit as i64), &since, &until, &cap])?;
+    // Starting a parallel worker costs ~1.2s on this database (each one loads the jieba
+    // dictionary) while the index lookup itself takes milliseconds: EXPLAIN ANALYZE,
+    // 2026-12-31, 3 Chinese words = 3.7s of worker start-up. Plain SET like pg_vec's.
+    client.execute("SET max_parallel_workers_per_gather = 0", &[]).ok();
+    let rows = match parse_fts_bool(query) {
+        None => client.query(sql, &[&query, &proj_like, &(limit as i64), &since, &until, &cap])?,
+        Some(b) => {
+            let expr = |cfg: &str| format!("({})", b.template.replace("@CFG@", cfg));
+            // The simple index cannot see a Chinese word inside a sentence, so it would
+            // let through rows that `NOT 中文` must exclude: leave those to jieba.
+            let simple = if b.has_not && b.leaves.iter().any(|l| has_cjk(l)) {
+                format!("({} && NULL::tsquery)", expr("simple"))
+            } else { expr("simple") };
+            let sql = sql.replace("plainto_tsquery('simple', $1)", &simple)
+                         .replace("plainto_tsquery('jiebacfg', $1)", &expr("jiebacfg"));
+            client.query(&sql, &[&b.leaves, &proj_like, &(limit as i64), &since, &until, &cap])?
+        }
+    };
     Ok(rows.iter().map(|r| PgRow {
         id: r.get(0),
         ts: r.get(1),
@@ -3781,8 +4038,73 @@ fn pg_fts(client: &mut postgres::Client, query: &str, project: Option<&str>, lim
     }).collect())
 }
 
+/// pgvector rejects `hnsw.ef_search` above 1000. The SET's error was ignored, so asking
+/// for 1800 (every automatic lookup did) silently left whatever value was there before.
 #[cfg(feature = "pg-backend")]
-fn pg_vec(client: &mut postgres::Client, http: &reqwest::blocking::Client, query: &str, project: Option<&str>, limit: usize, include_img: bool,
+const HNSW_EF_MAX: i64 = 1000;
+
+/// How many nearest rows a search looks at. Undated: 100. On the 37 labelled questions 40,
+/// 100 and 600 all found the answer 31 times, MRR 0.635 / 0.635 / 0.608, and every extra
+/// row is a random disk read (median search 8.9s at 600 to 1000, 2026-12-31). Dated: more,
+/// because rows outside the range are dropped afterwards.
+/// `CRS_HNSW_CANDIDATES` overrides both, for measuring.
+#[cfg(feature = "pg-backend")]
+fn hnsw_candidates(dated: bool) -> i64 {
+    std::env::var("CRS_HNSW_CANDIDATES").ok().and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(if dated { 400 } else { 100 }).clamp(40, HNSW_EF_MAX)
+}
+
+/// SQL for "distance from `column` to the query". Uses the 16-bit (`halfvec`) index when
+/// this database has it: a third of the size, so it stays in memory. The expression must
+/// match the index definition exactly, and an instance without the index must keep the
+/// `vector` form or it would scan the whole table. Checked once per process: restart
+/// `pgsearchd` after creating or dropping one.
+#[cfg(feature = "pg-backend")]
+fn nearest(client: &mut postgres::Client, index: &'static str, column: &str, lit: &str) -> (String, &'static str) {
+    static KNOWN: std::sync::Mutex<Vec<(&'static str, bool)>> = std::sync::Mutex::new(Vec::new());
+    let known = KNOWN.lock().ok().and_then(|k| k.iter().find(|(n, _)| *n == index).map(|(_, v)| *v));
+    let half = known.unwrap_or_else(|| {
+        match client.query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_index WHERE indexrelid = to_regclass($1::text) AND indisvalid)", &[&index]) {
+            Ok(r) => { let v: bool = r.get(0); if let Ok(mut k) = KNOWN.lock() { k.push((index, v)); } v }
+            Err(_) => false,
+        }
+    });
+    // Control arm for measuring the 16-bit index against the full one.
+    let half = half && std::env::var("CRS_FULL_INDEX").is_err();
+    (nearest_sql(half, column, lit), if half { copies_clause(index) } else { "" })
+}
+
+/// The de-duplicated indexes leave out copies of a text beyond the 10th (identical vectors
+/// cut parts of an HNSW graph off). Without the same condition in the query the planner
+/// cannot use them.
+#[cfg(feature = "pg-backend")]
+fn copies_clause(index: &str) -> &'static str {
+    match index {
+        "msg_emb_dedup_idx" => " AND emb_dup IS NOT TRUE",
+        "msg_distilled_dedup_idx" => " AND d.emb_dup IS NOT TRUE",
+        _ => "",
+    }
+}
+
+/// Rows already marked as an extra copy need no summary of their own. Empty on a database
+/// that has no `emb_dup` column.
+#[cfg(feature = "pg-backend")]
+fn skip_extra_copies(client: &mut postgres::Client) -> &'static str {
+    let has = client.query_one(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('msg') AND attname = 'emb_dup' AND NOT attisdropped)", &[])
+        .map(|r| r.get::<_, bool>(0)).unwrap_or(false);
+    if has { " AND msg.emb_dup IS NOT TRUE" } else { "" }
+}
+
+#[cfg(feature = "pg-backend")]
+fn nearest_sql(half: bool, column: &str, lit: &str) -> String {
+    if half { format!("({column}::halfvec(1024)) <=> '{lit}'::halfvec(1024)") }
+    else { format!("{column} <=> '{lit}'::vector") }
+}
+
+#[cfg(feature = "pg-backend")]
+fn pg_vec(client: &mut postgres::Client, emb: &[f32], project: Option<&str>, limit: usize, include_img: bool,
           since: Option<chrono::DateTime<Utc>>, until: Option<chrono::DateTime<Utc>>) -> Result<Vec<PgRow>> {
     // HNSW-first plan (MATERIALIZED) — without this, the planner picks Seq Scan
     // when filters are added alongside ORDER BY embedding <=> v, blowing
@@ -3802,27 +4124,22 @@ fn pg_vec(client: &mut postgres::Client, http: &reqwest::blocking::Client, query
     // over-fetch typically yields >50 usable rows. ef_search defaults to 40
     // on pgvector HNSW; we bump it inside the session to actually return up
     // to over_fetch candidates.
-    let emb = embed_pg_query(http, query)?;
-    let lit = vec_literal(&emb);
+    let lit = vec_literal(emb);
     let proj_like: Option<String> = project.map(|p| format!("%{}%", p));
-    let over_fetch = ((limit * 20).max(100)) as i64;
+    let dated = since.is_some() || until.is_some();
+    let over_fetch = hnsw_candidates(dated);
+    let (near, only) = nearest(client, "msg_emb_dedup_idx", "embedding", &lit);
     // ef_search: pgvector HNSW. Raise so HNSW returns up to over_fetch rows
     // (default 40 caps how many candidates the index walk surfaces). Plain
     // SET (not SET LOCAL) — we are not in a txn; SET persists on this pooled
     // connection but every vsearch resets to the same value, so no leak.
-    let ef = std::cmp::max(over_fetch as i32, 100);
+    let ef = over_fetch.clamp(100, HNSW_EF_MAX);
     client.execute(&format!("SET hnsw.ef_search = {ef}"), &[]).ok();
-    // Date-filtered HNSW: pgvector post-filters, so a selective ts predicate can
-    // drop every ef_search candidate → 0 rows. iterative_scan re-walks the graph
-    // until enough filtered rows are found (~+3ms warm; measured). Only when a date
-    // filter is active — reset to off otherwise so unfiltered/project-only queries
-    // keep today's exact fast path on this pooled connection.
-    if since.is_some() || until.is_some() {
-        client.execute("SET hnsw.iterative_scan = 'relaxed_order'", &[]).ok();
-        client.execute("SET hnsw.max_scan_tuples = 20000", &[]).ok();
-    } else {
-        client.execute("SET hnsw.iterative_scan = 'off'", &[]).ok();
-    }
+    // Dates: take the nearest `over_fetch` rows, then keep the ones in range. The former
+    // iterative scan (up to 20,000 rows, each a random read) ran past the 12s hook limit
+    // on a busy host as soon as dates really reached this query (2026-12-31). A narrow
+    // range can return fewer rows here; the pin leg applies the date inside its index
+    // search and fills in.
     // v1.15+: image_ocr UNION'd in with dist × 1.10 (~score × 0.91 de-emphasis)
     // so UI-screenshot noise doesn't crowd out real conversation rows while
     // still letting data-heavy screenshots (logs, tables) appear in top-N
@@ -3832,12 +4149,11 @@ fn pg_vec(client: &mut postgres::Client, http: &reqwest::blocking::Client, query
         format!(
             "WITH msg_knn AS MATERIALIZED (
                  SELECT id, ts, project, session_id, role, tool_name, content,
-                        embedding <=> '{lit}'::vector AS dist
+                        {near} AS dist
                  FROM msg
-                 WHERE embedding IS NOT NULL
+                 WHERE embedding IS NOT NULL{only}
                    AND ($1::text IS NULL OR project LIKE $1)
-                   AND ($4::timestamptz IS NULL OR ts >= $4) AND ($5::timestamptz IS NULL OR ts <= $5)
-                 ORDER BY embedding <=> '{lit}'::vector
+                 ORDER BY {near}
                  LIMIT $2
              ),
              img_knn AS MATERIALIZED (
@@ -3847,14 +4163,14 @@ fn pg_vec(client: &mut postgres::Client, http: &reqwest::blocking::Client, query
                  FROM image_ocr
                  WHERE embedding IS NOT NULL
                    AND ($1::text IS NULL OR project LIKE $1)
-                   AND ($4::timestamptz IS NULL OR ts >= $4) AND ($5::timestamptz IS NULL OR ts <= $5)
                  ORDER BY embedding <=> '{lit}'::vector
                  LIMIT $2
              ),
              knn AS (
                  SELECT * FROM msg_knn UNION ALL SELECT * FROM img_knn
              ),
-             filt AS (SELECT * FROM knn WHERE role IN ('user', 'assistant', 'image_ocr')),
+             filt AS (SELECT * FROM knn WHERE role IN ('user', 'assistant', 'image_ocr')
+                        AND ($4::timestamptz IS NULL OR ts >= $4) AND ($5::timestamptz IS NULL OR ts <= $5)),
              dedup AS (
                  SELECT DISTINCT ON (content) id, ts, project, session_id, role, tool_name, content, dist
                  FROM filt
@@ -3869,15 +4185,15 @@ fn pg_vec(client: &mut postgres::Client, http: &reqwest::blocking::Client, query
         format!(
             "WITH knn AS MATERIALIZED (
                  SELECT id, ts, project, session_id, role, tool_name, content,
-                        embedding <=> '{lit}'::vector AS dist
+                        {near} AS dist
                  FROM msg
-                 WHERE embedding IS NOT NULL
+                 WHERE embedding IS NOT NULL{only}
                    AND ($1::text IS NULL OR project LIKE $1)
-                   AND ($4::timestamptz IS NULL OR ts >= $4) AND ($5::timestamptz IS NULL OR ts <= $5)
-                 ORDER BY embedding <=> '{lit}'::vector
+                 ORDER BY {near}
                  LIMIT $2
              ),
-             filt AS (SELECT * FROM knn WHERE role IN ('user', 'assistant')),
+             filt AS (SELECT * FROM knn WHERE role IN ('user', 'assistant')
+                        AND ($4::timestamptz IS NULL OR ts >= $4) AND ($5::timestamptz IS NULL OR ts <= $5)),
              dedup AS (
                  SELECT DISTINCT ON (content) id, ts, project, session_id, role, tool_name, content, dist
                  FROM filt
@@ -3908,7 +4224,7 @@ fn pg_hybrid(client: &mut postgres::Client, http: &reqwest::blocking::Client, qu
     // image_ocr rows already de-emphasized inside pg_vec (dist × 1.10); FTS path
     // relies on ts-DESC + DISTINCT ON dedup for natural de-emphasis.
     let fts = pg_fts(client, query, project, limit * 3, include_img, None, None)?;
-    let vec = pg_vec(client, http, query, project, limit * 3, include_img, None, None)?;
+    let vec = pg_vec(client, &embed_pg_query(http, query)?, project, limit * 3, include_img, None, None)?;
     use std::collections::HashMap;
     type Key = (Option<chrono::DateTime<Utc>>, String, String);
     let key = |r: &PgRow| -> Key { (r.ts, r.role.clone(), r.content.clone()) };
@@ -3933,6 +4249,89 @@ fn pg_hybrid(client: &mut postgres::Client, http: &reqwest::blocking::Client, qu
     });
     merged.truncate(limit);
     Ok(merged)
+}
+
+/// What a question is made of, for finding it again inside a long message: words and
+/// numbers as they are, Chinese as pairs of characters. A word counts for more than a pair.
+#[cfg(feature = "pg-backend")]
+fn question_terms(query: &str) -> Vec<(String, f64)> {
+    const FILLER: &str = "的了是嗎呢吧啊哪什麼怎多少幾誰為有在和跟與請";
+    let low = query.to_lowercase();
+    let re = regex::Regex::new(r"[a-z0-9][a-z0-9._:/-]*[a-z0-9]|[\u{3400}-\u{9FFF}]+").expect("static regex");
+    let mut out: Vec<(String, f64)> = Vec::new();
+    let mut add = |t: String, w: f64| if !out.iter().any(|(x, _)| *x == t) { out.push((t, w)); };
+    for m in re.find_iter(&low) {
+        let t = m.as_str();
+        if t.is_ascii() { add(t.to_string(), 2.5); continue; }
+        let cs: Vec<char> = t.chars().collect();
+        for p in cs.windows(2).filter(|p| !p.iter().any(|c| FILLER.contains(*c))) { add(p.iter().collect(), 1.0); }
+    }
+    out
+}
+
+/// The parts of `content` that share most with the question, after a few words of its
+/// opening. Rows used to be cut at 200 characters from the start: on 2026-12-31 osearch
+/// ranked the right message in the top two for four questions out of four and showed the
+/// answer for one, because it stood further down.
+/// Returns the text and whether anything was left out.
+#[cfg(feature = "pg-backend")]
+fn best_excerpt(content: &str, query: &str, width: usize) -> (String, bool) {
+    const HEAD: usize = 40;
+    let flat: Vec<char> = content.split_whitespace().collect::<Vec<_>>().join(" ").chars().collect();
+    if flat.len() <= width + HEAD { return (flat.into_iter().collect(), false); }
+    // One char in, one char out, so positions in `low` are positions in `flat`.
+    let low: Vec<char> = flat.iter().map(|c| c.to_ascii_lowercase()).collect();
+    // Where each term stands. A term all over this message says little about which part.
+    let found: Vec<(Vec<usize>, usize, f64)> = question_terms(query).into_iter().filter_map(|(t, w)| {
+        let t: Vec<char> = t.chars().collect();
+        let at: Vec<usize> = low.windows(t.len()).enumerate().filter(|(_, x)| *x == t.as_slice()).map(|(i, _)| i).collect();
+        (!at.is_empty()).then(|| { let w = w / (1.0 + (at.len() as f64).ln()); (at, t.len(), w) })
+    }).collect();
+    // Two shorter parts rather than one: a message often names the thing in one place and
+    // gives its value in another. The second part is chosen for what the first lacks.
+    let part = width / 2;
+    let holds = |from: usize, (at, len, _): &(Vec<usize>, usize, f64)| {
+        at.get(at.partition_point(|x| *x < from)).is_some_and(|x| x + len <= from + part)
+    };
+    let pick = |seen: Option<usize>| -> (usize, f64) {
+        let score = |from: usize| -> f64 {
+            found.iter().filter(|f| holds(from, f) && !seen.is_some_and(|s| holds(s, f))).map(|f| f.2).sum()
+        };
+        let mut best = (0usize, score(0));
+        // Start a little before a term: what it is about usually comes first, its value after.
+        for x in found.iter().flat_map(|(at, _, _)| at) {
+            let from = x.saturating_sub(part / 5).min(flat.len() - part);
+            let sc = score(from);
+            if sc > best.1 + 1e-9 || (sc > best.1 - 1e-9 && from < best.0) { best = (from, sc); }
+        }
+        best
+    };
+    let first = pick(None).0;
+    let (second, gain) = pick(Some(first));
+    // Nothing left to add: let the first part run on instead.
+    let mut parts = if gain > 0.0 { vec![(first, first + part), (second, second + part)] } else { vec![(first, first + width)] };
+    parts.push((0, HEAD));
+    parts.sort_unstable();
+    let mut text = String::new();
+    let mut at = 0;
+    for (from, to) in parts {
+        let (from, to) = (from.max(at), to.min(flat.len()));
+        if from >= to { continue; }
+        if from > at { text.push_str(" … "); }
+        text.extend(&flat[from..to]);
+        at = to;
+    }
+    if at < flat.len() { text.push('…'); }
+    (text, true)
+}
+
+/// A search result row: the part that answers the question, and how to read the rest.
+#[cfg(feature = "pg-backend")]
+fn fmt_hit(r: &PgRow, query: &str, width: usize) -> String {
+    let (text, cut) = best_excerpt(&r.content, query, width);
+    let mut shown = r.clone();
+    shown.content = match r.id { Some(id) if cut && id > 0 => format!("{text} 〔全文 crs at {id}〕"), _ => text };
+    fmt_pg_row(&shown, usize::MAX)
 }
 
 #[cfg(feature = "pg-backend")]
@@ -4089,16 +4488,27 @@ fn handle_client(
     // include_img defaults to TRUE (v1.15+) when absent — older clients keep working.
     let include_img = req.get("include_img").and_then(|v| v.as_bool()).unwrap_or(true);
 
+    let day = |k: &str| req.get(k).and_then(|v| v.as_str())
+        .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok()).map(|d| d.with_timezone(&Utc));
+    let (since, until) = (day("since"), day("until"));
+
+    // The asker may already have the query's vector; anything unusable is ignored.
+    let emb = || match vec_from_json(req.get("emb")) {
+        Some(v) => Ok(v),
+        None => embed_pg_query(&http, query),
+    };
+
     let t0 = std::time::Instant::now();
     let mut conn = pool.get()?;
     let rows = match mode {
-        "vec" => pg_vec(&mut *conn, &http, query, project, limit, include_img, None, None)?,
+        "vec" => pg_vec(&mut *conn, &emb()?, project, limit, include_img, since, until)?,
+        "pin" => pg_pin(&mut *conn, query, project, limit, include_img, since, until)?,
         "hybrid" => pg_hybrid(&mut *conn, &http, query, project, limit, include_img)?,
         // osearch's orient leg. Added 2026-07-30 so all three legs share the pool:
         // without it the orient leg had no daemon path and opened a direct TLS
         // connection every time (connect 613ms direct against 2ms via the socket).
-        "orient" => pg_distill_orient(&mut *conn, &http, query, project, limit)?,
-        _ => pg_fts(&mut *conn, query, project, limit, include_img, None, None)?,
+        "orient" => pg_distill_orient(&mut *conn, &emb()?, project, limit, since.is_some() || until.is_some())?,
+        _ => pg_fts(&mut *conn, query, project, limit, include_img, since, until)?,
     };
     let query_ms = t0.elapsed().as_millis();
 
@@ -4307,8 +4717,13 @@ fn cmd_pgsearchd(pool_size: u32) -> Result<()> {
     Ok(())
 }
 
+/// (since, until), both optional. Until 2026-12-31 the daemon request had no such field,
+/// so "昨天 …" was parsed, announced, and then searched over all time.
+#[cfg(feature = "pg-backend")]
+type DateRange = (Option<chrono::DateTime<Utc>>, Option<chrono::DateTime<Utc>>);
+
 #[cfg(all(feature = "pg-backend", unix))]
-fn try_daemon(mode: &str, query: &str, project: Option<&str>, limit: usize, include_img: bool) -> Option<(Vec<PgRow>, u128)> {
+fn try_daemon(mode: &str, query: &str, emb: Option<&[f32]>, project: Option<&str>, limit: usize, include_img: bool, range: DateRange) -> Option<(Vec<PgRow>, u128)> {
     use std::io::{BufRead, BufReader, Write};
     let sock_path = pgsearchd_socket_path().ok()?;
     if !sock_path.exists() { return None; }
@@ -4318,7 +4733,8 @@ fn try_daemon(mode: &str, query: &str, project: Option<&str>, limit: usize, incl
     let mut writer = stream;
     let req = serde_json::json!({
         "mode": mode, "query": query, "project": project, "limit": limit,
-        "include_img": include_img,
+        "include_img": include_img, "emb": emb,
+        "since": range.0.map(|d| d.to_rfc3339()), "until": range.1.map(|d| d.to_rfc3339()),
     });
     writeln!(writer, "{}", req).ok()?;
     writer.flush().ok()?;
@@ -4331,7 +4747,7 @@ fn try_daemon(mode: &str, query: &str, project: Option<&str>, limit: usize, incl
 }
 
 #[cfg(all(feature = "pg-backend", not(unix)))]
-fn try_daemon(_mode: &str, _query: &str, _project: Option<&str>, _limit: usize, _include_img: bool) -> Option<(Vec<PgRow>, u128)> {
+fn try_daemon(_mode: &str, _query: &str, _emb: Option<&[f32]>, _project: Option<&str>, _limit: usize, _include_img: bool, _range: DateRange) -> Option<(Vec<PgRow>, u128)> {
     None  // pgsearchd is unix-only; non-unix always falls through to direct connect
 }
 
@@ -4380,7 +4796,7 @@ fn pg_search_dispatch(mode: &str, query: &str, project: Option<&str>, limit: usi
 {
     let total_t0 = std::time::Instant::now();
     if !no_daemon {
-        if let Some((rows, q)) = try_daemon(mode, query, project, limit, include_img) {
+        if let Some((rows, q)) = try_daemon(mode, query, None, project, limit, include_img, (None, None)) {
             let total = total_t0.elapsed().as_millis();
             return Ok((rows, total.saturating_sub(q), q, "daemon"));
         }
@@ -4391,7 +4807,7 @@ fn pg_search_dispatch(mode: &str, query: &str, project: Option<&str>, limit: usi
     let http = http_client()?;
     let t1 = std::time::Instant::now();
     let rows = match mode {
-        "vec" => pg_vec(&mut pg, &http, query, project, limit, include_img, None, None)?,
+        "vec" => pg_vec(&mut pg, &embed_pg_query(&http, query)?, project, limit, include_img, None, None)?,
         "hybrid" => pg_hybrid(&mut pg, &http, query, project, limit, include_img)?,
         _ => pg_fts(&mut pg, query, project, limit, include_img, None, None)?,
     };
@@ -4456,7 +4872,14 @@ ALTER TABLE msg_distilled FORCE ROW LEVEL SECURITY;
 #[cfg(feature = "pg-backend")]
 fn cmd_distill_init() -> Result<()> {
     let mut pg = pg_connect()?;
-    pg.batch_execute(MSG_DISTILLED_DDL)?;
+    // Same rule: the DDL locks msg_distilled even when nothing is missing, and it killed
+    // an online index build on 2026-12-31. Any one of the indexes missing = run it all.
+    let ready: bool = pg.query_one(
+        "SELECT to_regclass('msg_distilled_orig') IS NOT NULL AND to_regclass('msg_distilled_tsv') IS NOT NULL
+            AND (to_regclass('msg_distilled_hnsw') IS NOT NULL OR to_regclass('msg_distilled_dedup_idx') IS NOT NULL)
+            AND COALESCE((SELECT relrowsecurity AND relforcerowsecurity FROM pg_class
+                          WHERE oid = to_regclass('msg_distilled')), false)", &[])?.get(0);
+    if !ready { pg.batch_execute(MSG_DISTILLED_DDL)?; }
     let exists: bool = pg.query_one(
         "SELECT EXISTS(SELECT 1 FROM pg_policies WHERE tablename='msg_distilled' AND policyname='rbac_hier')",
         &[])?.get(0);
@@ -4496,11 +4919,13 @@ fn cmd_distill_missing(workers: usize, limit: usize, project_prefix: Option<Stri
     // 2026-11-03 on the M4, 3B is ~3x faster but less faithful (similarity to the
     // source 0.833 vs 0.886), so the small model only gets rows search reaches
     // mostly through episodes and raw text. distill_model records which ran.
-    let prefix_clause = format!("{}{}", prefix_clause, distill_age_clause());
+    let prefix_clause = format!("{}{}{}", prefix_clause, distill_age_clause(), skip_extra_copies(&mut pg_connect()?));
     let model = distill_model();
 
-    // Scale context: how many rows still lack a distilled entry.
-    {
+    // Scale context: how many rows still lack a distilled entry. This reads the whole table
+    // (74 s at 1.1M rows), so the backfill loop asks for it only once in a while.
+    let count_first = std::env::var("CRS_DISTILL_NO_COUNT").is_err();
+    if count_first {
         let mut pg = pg_connect()?;
         let cnt_sql = format!(
             concat!("SELECT COUNT(*) FROM msg WHERE NOT EXISTS \
@@ -4545,7 +4970,11 @@ fn cmd_distill_missing(workers: usize, limit: usize, project_prefix: Option<Stri
             .filter(|(id, _)| !attempted.contains(id))
             .take(remaining)
             .collect();
-        if jobs.is_empty() { break; } // no fresh pending rows left
+        if jobs.is_empty() {
+            // Same line the count prints, so the loop still sees an empty queue and idles.
+            if !count_first && attempted.is_empty() { println!("distill-missing: 0 pending (nothing selected)"); }
+            break; // no fresh pending rows left
+        }
         for (id, _) in &jobs { attempted.insert(*id); }
 
         // Two kinds of "nothing came back" must be kept apart:
@@ -4699,12 +5128,12 @@ fn orient_tool_clause() -> &'static str {
 }
 
 #[cfg(feature = "pg-backend")]
-fn pg_distill_orient(client: &mut postgres::Client, http: &reqwest::blocking::Client, query: &str, project: Option<&str>, limit: usize) -> Result<Vec<PgRow>> {
-    let emb = embed_pg_query(http, query)?;
-    let lit = vec_literal(&emb);
+fn pg_distill_orient(client: &mut postgres::Client, emb: &[f32], project: Option<&str>, limit: usize, dated: bool) -> Result<Vec<PgRow>> {
+    let lit = vec_literal(emb);
     let proj_like: Option<String> = project.map(|p| format!("%{}%", p));
-    let over_fetch = ((limit * 20).max(100)) as i64;
-    let ef = std::cmp::max(over_fetch as i32, 100);
+    let over_fetch = hnsw_candidates(dated);
+    let (near, only) = nearest(client, "msg_distilled_dedup_idx", "d.summary_embedding", &lit);
+    let ef = over_fetch.clamp(100, HNSW_EF_MAX);
     client.execute(&format!("SET hnsw.ef_search = {ef}"), &[]).ok();
     // Control arm for the 2026-10-27 measurement: 71% of distilled rows are tool
     // calls / tool output. Before the distiller stops producing them, this shows
@@ -4712,10 +5141,10 @@ fn pg_distill_orient(client: &mut postgres::Client, http: &reqwest::blocking::Cl
     let tool_clause = orient_tool_clause();
     let sql = format!(
         "WITH knn AS MATERIALIZED (
-             SELECT d.original_id, d.summary_embedding <=> '{lit}'::vector AS dist
+             SELECT d.original_id, {near} AS dist
              FROM msg_distilled d
-             WHERE d.summary_embedding IS NOT NULL
-             ORDER BY d.summary_embedding <=> '{lit}'::vector
+             WHERE d.summary_embedding IS NOT NULL{only}
+             ORDER BY {near}
              LIMIT $2
          )
          SELECT m.id, m.ts, m.project, m.session_id, m.role, m.tool_name, m.content, knn.dist
@@ -4746,13 +5175,21 @@ struct OsearchResult {
     fused_n: usize,
 }
 
+/// How close the best episode card must be to be shown first. Measured 2026-12-31 on 300
+/// real user messages: below 0.34 nearly every card was about the same matter; 0.34–0.37
+/// was about half. `CRS_CARD_FIRST=0` is the control arm.
+#[cfg(feature = "pg-backend")]
+fn card_first_max_dist() -> f64 {
+    std::env::var("CRS_CARD_FIRST").ok().and_then(|v| v.parse().ok()).unwrap_or(0.34)
+}
+
 // Fetch the three legs + adaptive-weighted RRF fusion; returns the ranked rows
 // (truncated to `limit`) + per-leg counts. Shared by `cmd_osearch` (prints) and
 // `cmd_osearch_eval` (scores) so both walk the identical ranking path.
 #[cfg(feature = "pg-backend")]
-fn osearch_ranked(pg: &mut postgres::Client, http: &reqwest::blocking::Client,
-                  query: &str, project: Option<&str>, limit: usize, include_img: bool,
+fn osearch_ranked(pg: &mut postgres::Client, q: &QueryVec, project: Option<&str>, limit: usize, include_img: bool,
                   since: Option<chrono::DateTime<Utc>>, until: Option<chrono::DateTime<Utc>>) -> OsearchResult {
+    let query = q.text;
     // Over-fetch per leg so RRF has cross-leg material to fuse, then trim to limit.
     let pool = (limit * 3).max(20);
     // The three legs run CONCURRENTLY and preferably through pgsearchd (2026-07-30).
@@ -4779,14 +5216,18 @@ fn osearch_ranked(pg: &mut postgres::Client, http: &reqwest::blocking::Client,
     // contend for the same uplink. Warm is what the hook actually hits.
     let (pin, recall, orient, episode) = std::thread::scope(|sc| {
         let h_pin = sc.spawn(|| {
-            if let Some((rows, _)) = try_daemon("fts", query, project, pool, include_img) { return rows; }
+            // CRS_PIN_STRICT=1 is the control arm: every word must match, as before.
+            let strict = std::env::var("CRS_PIN_STRICT").is_ok_and(|v| v == "1");
+            let mode = if strict { "fts" } else { "pin" };
+            if let Some((rows, _)) = try_daemon(mode, query, None, project, pool, include_img, (since, until)) { return rows; }
             let Ok(mut c) = pg_connect() else { return Vec::new() };
-            pg_fts(&mut c, query, project, pool, include_img, since, until).unwrap_or_default()
+            if strict { pg_fts(&mut c, query, project, pool, include_img, since, until) }
+            else { pg_pin(&mut c, query, project, pool, include_img, since, until) }.unwrap_or_default()
         });
         let h_recall = sc.spawn(|| {
-            if let Some((rows, _)) = try_daemon("vec", query, project, pool, include_img) { return rows; }
-            let (Ok(mut c), Ok(h)) = (pg_connect(), http_client()) else { return Vec::new() };
-            pg_vec(&mut c, &h, query, project, pool, include_img, since, until).unwrap_or_default()
+            if let Some((rows, _)) = try_daemon("vec", query, q.vec(), project, pool, include_img, (since, until)) { return rows; }
+            let (Some(v), Ok(mut c)) = (q.vec(), pg_connect()) else { return Vec::new() };
+            pg_vec(&mut c, v, project, pool, include_img, since, until).unwrap_or_default()
         });
         // orient: v1 project-only, NO ts — msg_distilled has no ts column; a post-KNN
         // join-filter on msg.ts would collapse (iterative_scan can't help). ADD-only;
@@ -4795,10 +5236,10 @@ fn osearch_ranked(pg: &mut postgres::Client, http: &reqwest::blocking::Client,
             // The daemon is a separate process and does not see CRS_ORIENT_NO_TOOLS,
             // so the control arm must take the direct path or it measures nothing.
             if !orient_no_tools() {
-                if let Some((rows, _)) = try_daemon("orient", query, project, pool, include_img) { return rows; }
+                if let Some((rows, _)) = try_daemon("orient", query, q.vec(), project, pool, include_img, (since, until)) { return rows; }
             }
-            let (Ok(mut c), Ok(h)) = (pg_connect(), http_client()) else { return Vec::new() };
-            match pg_distill_orient(&mut c, &h, query, project, pool) {
+            let (Some(v), Ok(mut c)) = (q.vec(), pg_connect()) else { return Vec::new() };
+            match pg_distill_orient(&mut c, v, project, pool, since.is_some() || until.is_some()) {
                 Ok(v) => v,
                 Err(e) => { eprintln!("  (orient skipped: {e})"); Vec::new() }
             }
@@ -4807,14 +5248,20 @@ fn osearch_ranked(pg: &mut postgres::Client, http: &reqwest::blocking::Client,
         // has no episode route. CRS_NO_EPISODE=1 is the control arm.
         let h_episode = sc.spawn(|| {
             if std::env::var("CRS_NO_EPISODE").map(|v| v == "1").unwrap_or(false) { return Vec::new(); }
-            let (Ok(mut c), Ok(h)) = (pg_connect(), http_client()) else { return Vec::new() };
-            pg_episode_leg(&mut c, &h, query, project, pool).unwrap_or_default()
+            let (Some(v), Ok(mut c)) = (q.vec(), pg_connect()) else { return Vec::new() };
+            pg_episode_leg(&mut c, v, query, project, pool).unwrap_or_default()
         });
         (h_pin.join().unwrap_or_default(),
          h_recall.join().unwrap_or_default(),
          h_orient.join().unwrap_or_default(),
          h_episode.join().unwrap_or_default())
     });
+
+    // orient and episode search without a date, so drop what falls outside it here.
+    let in_range = |r: &PgRow| since.is_none_or(|s| r.ts.is_some_and(|t| t >= s))
+        && until.is_none_or(|u| r.ts.is_some_and(|t| t <= u));
+    let orient: Vec<PgRow> = orient.into_iter().filter(|r| in_range(r)).collect();
+    let episode: Vec<PgRow> = episode.into_iter().filter(|r| in_range(r)).collect();
 
     // Adaptive weighted RRF — cheap query routing without a classifier:
     //   • Natural-language query (has ? / ？, or long) → recall (semantic) 2× weight.
@@ -4868,7 +5315,13 @@ fn osearch_ranked(pg: &mut postgres::Client, http: &reqwest::blocking::Client,
     }
 
     let mut ranked_ids: Vec<i64> = score.keys().copied().collect();
-    ranked_ids.sort_by(|a, b| score[b].partial_cmp(&score[a]).unwrap_or(std::cmp::Ordering::Equal));
+    // Equal scores are common; newest first, or the order changes from run to run.
+    ranked_ids.sort_by(|a, b| score[b].partial_cmp(&score[a]).unwrap_or(std::cmp::Ordering::Equal).then(b.cmp(a)));
+    // The episode leg votes alone for its card, so fusion buried it: the card that answers
+    // "the mail account password is wrong" was first in its leg and absent from the ten.
+    if let Some(id) = episode.first().filter(|r| r.score.is_some_and(|d| d < card_first_max_dist())).and_then(|r| r.id) {
+        if let Some(at) = ranked_ids.iter().position(|x| *x == id) { ranked_ids[..=at].rotate_right(1); }
+    }
     let fused_n = score.len();
     let ranked: Vec<(PgRow, String)> = ranked_ids.iter().take(limit)
         .map(|key| (row_of[key].clone(), legs_of[key].join("+")))
@@ -4941,11 +5394,20 @@ fn parse_n_days(s: &str) -> Option<i64> {
 // identical to pre-self-query for plain queries.
 #[cfg(feature = "pg-backend")]
 fn extract_filters(query: &str) -> (String, Option<chrono::DateTime<Utc>>, Option<chrono::DateTime<Utc>>, Option<String>) {
-    use chrono::{Datelike, Duration, TimeZone};
-    let now = Utc::now();
-    let mid = |y: i32, m: u32, d: u32| Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).single();
-    let day_start = |d: chrono::DateTime<Utc>| mid(d.year(), d.month(), d.day()).unwrap_or(d);
+    extract_filters_at(query, chrono::Local::now())
+}
+
+/// "Yesterday" is the asker's yesterday, so days start at LOCAL midnight (UTC midnight
+/// is 08:00 in Taipei — it cut every morning out of "今天").
+#[cfg(feature = "pg-backend")]
+fn extract_filters_at<Tz: chrono::TimeZone>(query: &str, now: chrono::DateTime<Tz>) -> (String, Option<chrono::DateTime<Utc>>, Option<chrono::DateTime<Utc>>, Option<String>) {
+    use chrono::{Datelike, Duration};
+    let tz = now.timezone();
+    let mid = |y: i32, m: u32, d: u32| tz.with_ymd_and_hms(y, m, d, 0, 0, 0).earliest().map(|t| t.with_timezone(&Utc));
+    let day_start = |d: chrono::DateTime<Tz>| mid(d.year(), d.month(), d.day()).unwrap_or_else(|| d.with_timezone(&Utc));
     let month_range = |y: i32, m: u32| {
+        // A month that has not started yet means last year's: "12月" asked in January.
+        let y = if y == now.year() && m > now.month() { y - 1 } else { y };
         let s = mid(y, m, 1);
         let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
         (s, mid(ny, nm, 1).map(|x| x - Duration::seconds(1)))
@@ -4964,7 +5426,11 @@ fn extract_filters(query: &str) -> (String, Option<chrono::DateTime<Utc>>, Optio
     if since.is_none() {
         let en: [(&str, u32); 12] = [("january",1),("february",2),("march",3),("april",4),("may",5),("june",6),("july",7),("august",8),("september",9),("october",10),("november",11),("december",12)];
         let low = cleaned.to_lowercase();
-        for (name, m) in en { if contains_token(&low, name) { let (s,e)=month_range(now.year(),m); since=s; until=e; cleaned=strip_token(&cleaned,name); break; } }
+        for (name, m) in en {
+            // "may" and "march" are ordinary words; only "in May" / "last March" is a date.
+            let ordinary = matches!(name, "may" | "march")
+                && !["in", "last", "since", "during"].iter().any(|p| contains_token(&low, &format!("{p} {name}")));
+            if !ordinary && contains_token(&low, name) { let (s,e)=month_range(now.year(),m); since=s; until=e; cleaned=strip_token(&cleaned,name); break; } }
     }
 
     // relative windows (only if no absolute month matched)
@@ -4986,25 +5452,25 @@ fn extract_filters(query: &str) -> (String, Option<chrono::DateTime<Utc>>, Optio
             else if *sd == -101 { since = mid(now.year(), now.month(), 1); until = None; }
             else if *sd == -102 { // 上週 = previous calendar week (Mon 00:00 .. Sun 23:59:59)
                 let dow = now.weekday().num_days_from_monday() as i64;
-                let this_mon = day_start(now - Duration::days(dow));
+                let this_mon = day_start(now.clone() - Duration::days(dow));
                 since = Some(this_mon - Duration::days(7));
                 until = Some(this_mon - Duration::seconds(1));
             }
             else if *sd == -103 { // 這週 = this calendar week (Mon 00:00 .. now)
                 let dow = now.weekday().num_days_from_monday() as i64;
-                since = Some(day_start(now - Duration::days(dow)));
+                since = Some(day_start(now.clone() - Duration::days(dow)));
                 until = None;
             }
             else {
-                since = Some(day_start(now - Duration::days(*sd)));
-                until = if *ud < 0 { None } else { Some(day_start(now - Duration::days(*ud)) + Duration::days(1) - Duration::seconds(1)) };
+                since = Some(day_start(now.clone() - Duration::days(*sd)));
+                until = if *ud < 0 { None } else { Some(day_start(now.clone() - Duration::days(*ud)) + Duration::days(1) - Duration::seconds(1)) };
             }
             for p in *phrases { if p.chars().all(|c| c.is_ascii()) { cleaned = strip_token(&cleaned, p); } else { cleaned = cleaned.replace(p, " "); } }
             break;
         }
     }
     // explicit "近N天 / N days"
-    if since.is_none() { if let Some(n) = parse_n_days(&cleaned) { since = Some(day_start(now - Duration::days(n))); } }
+    if since.is_none() { if let Some(n) = parse_n_days(&cleaned) { since = Some(day_start(now.clone() - Duration::days(n))); } }
 
     // project slug (whole-token)
     let mut project: Option<String> = None;
@@ -5034,30 +5500,30 @@ fn cmd_osearch(query: &str, project: Option<&str>, limit: usize, no_img: bool, w
     // byte-identical to today (no note, no cleaned-query change, no filter unless typed).
     if auto_fired {
         eprintln!("# self-query: q='{}' since={:?} until={:?} project={:?}", text,
-            eff_since.map(|d| d.format("%Y-%m-%d").to_string()),
-            eff_until.map(|d| d.format("%Y-%m-%d").to_string()), eff_project);
+            eff_since.map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string()),
+            eff_until.map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string()), eff_project);
     }
 
     let mut pg = pg_connect()?;
-    let http = http_client()?;
 
     // Skill leg, run CONCURRENTLY with the three row legs on its own connection.
-    // It needs a local embed (the row legs may get theirs server-side via the
-    // daemon, so there is nothing to share), and serially that embed was pure
-    // added latency on every single prompt — the auto-osearch hook runs this on
-    // each user message under a 12s timeout. Alongside, it costs nothing: it
-    // finishes long before the slowest row leg.
+    // Serially it was pure added latency on every single prompt — the auto-osearch
+    // hook runs this on each user message under a 12s timeout. All legs share one
+    // embedding of the question (`qv`).
+    let qv = QueryVec::new(text);
     let (r, skill_hits) = std::thread::scope(|sc| {
         let sk = sc.spawn(|| {
-            let (Ok(mut c), Ok(h)) = (pg_connect(), http_client()) else { return Vec::new() };
-            match embed_text(&h, text) {
-                Ok(e) => skill_leg(&mut c, &e, 2),
-                Err(_) => Vec::new(),
-            }
+            let (Some(v), Ok(mut c)) = (qv.vec(), pg_connect()) else { return Vec::new() };
+            skill_leg(&mut c, v, 2)
         });
         // --for-prompt drops rows after ranking, so over-fetch to still fill `limit`.
         let fetch = if for_prompt { limit * 3 } else { limit };
-        let r = osearch_ranked(&mut pg, &http, text, eff_project.as_deref(), fetch, include_img, eff_since, eff_until);
+        let mut r = osearch_ranked(&mut pg, &qv, eff_project.as_deref(), fetch, include_img, eff_since, eff_until);
+        // A date we guessed must not hide the answer. An explicit --since is obeyed.
+        if r.ranked.is_empty() && since_hours.is_none() && (eff_since.is_some() || eff_until.is_some()) {
+            eprintln!("# nothing in that date range — searching all dates instead");
+            r = osearch_ranked(&mut pg, &QueryVec::new(query), eff_project.as_deref(), fetch, include_img, None, None);
+        }
         (r, sk.join().unwrap_or_default())
     });
     let mut r = r;
@@ -5068,10 +5534,10 @@ fn cmd_osearch(query: &str, project: Option<&str>, limit: usize, no_img: bool, w
     // Printed BEFORE the rows, because it answers a different question: the rows
     // say "here is what you did", a skill says "here is how this is done, don't
     // re-derive it". A pointer only — never fetched or executed automatically.
-    // The 0.62 cut-off keeps it silent on unrelated queries; without it every
-    // search would name its nearest skill, which is how a hint becomes noise
-    // people learn to scroll past.
-    for (name, desc, dist) in skill_hits.iter().filter(|(_, _, d)| *d < 0.62) {
+    // The cut-off keeps it silent on unrelated queries; without it every search
+    // would name its nearest skill, which is how a hint becomes noise people
+    // learn to scroll past.
+    for (name, desc, dist) in skill_hits.iter().filter(|(_, _, d)| skill_is_close(*d)) {
         let short: String = desc.chars().take(110).collect();
         println!("📌 現成 SOP: {name}  (d={dist:.3})  → crs skill-sync {name}");
         println!("   {short}");
@@ -5081,7 +5547,13 @@ fn cmd_osearch(query: &str, project: Option<&str>, limit: usize, no_img: bool, w
         let prefix = if with_id {
             format!("id={} sid={} ", row.id.unwrap_or(-1), row.session_id.chars().take(8).collect::<String>())
         } else { String::new() };
-        println!("{}[{}] {}", prefix, tag, fmt_pg_row(row, 200));
+        // A card is already a summary, read from the top; one with dead ends is worth its length.
+        let line = if row.content.starts_with("🧭 [事件]") {
+            fmt_pg_row(row, if row.content.contains("❌ 別試") || row.content.contains("⏳ 以前沒用") { 700 } else { 200 })
+        } else {
+            fmt_hit(row, text, if for_prompt { 200 } else { 300 })
+        };
+        println!("{prefix}[{tag}] {line}");
     }
     eprintln!("\n# osearch(RRF): pin={} recall={} orient={} → {} fused, top {} shown",
         r.pin_n, r.recall_n, r.orient_n, r.fused_n, r.ranked.len());
@@ -5168,11 +5640,19 @@ fn importance_of(role: &str, tool_name: Option<&str>, content: &str) -> i16 {
 }
 
 #[cfg(feature = "pg-backend")]
-fn cmd_importance_backfill(limit: usize, project_prefix: Option<String>) -> Result<()> {
+fn cmd_importance_backfill(limit: usize, project_prefix: Option<String>, report: bool) -> Result<()> {
     let mut pg = pg_connect()?;
-    pg.batch_execute("ALTER TABLE msg ADD COLUMN IF NOT EXISTS importance SMALLINT")?;
-    pg.batch_execute(
-        "CREATE INDEX IF NOT EXISTS msg_importance_null ON msg(id) WHERE importance IS NULL")?;
+    // Look before altering: `IF NOT EXISTS` still takes the table lock first. This runs
+    // every 15 minutes, so each run made every search queue behind any slow statement
+    // on msg, and would have deadlocked with an online index build (2026-12-31).
+    let ready: bool = pg.query_one(
+        "SELECT to_regclass('msg_importance_null') IS NOT NULL AND EXISTS (SELECT 1 FROM pg_attribute
+           WHERE attrelid = 'msg'::regclass AND attname = 'importance' AND NOT attisdropped)", &[])?.get(0);
+    if !ready {
+        pg.batch_execute("ALTER TABLE msg ADD COLUMN IF NOT EXISTS importance SMALLINT")?;
+        pg.batch_execute(
+            "CREATE INDEX IF NOT EXISTS msg_importance_null ON msg(id) WHERE importance IS NULL")?;
+    }
 
     let prefix_clause = match &project_prefix {
         Some(_) => " AND project LIKE $1",
@@ -5217,10 +5697,13 @@ fn cmd_importance_backfill(limit: usize, project_prefix: Option<String>) -> Resu
         eprintln!("  scored {done} rows ({:.1}s)", t0.elapsed().as_secs_f64());
         if rows.len() < take { break; }
     }
+    println!("importance-backfill: scored {done} rows in {:.1}s", t0.elapsed().as_secs_f64());
+    // The breakdown reads the whole table, so only when someone runs this by hand,
+    // not after every 15-minute build.
+    if !report { return Ok(()); }
     let dist = pg.query(
         "SELECT COALESCE(importance,0)::int AS s, count(*) FROM msg WHERE importance IS NOT NULL \
          GROUP BY 1 ORDER BY 1 DESC", &[])?;
-    println!("importance-backfill: scored {done} rows in {:.1}s", t0.elapsed().as_secs_f64());
     for r in &dist {
         let s: i32 = r.get(0);
         let n: i64 = r.get(1);
@@ -5290,6 +5773,14 @@ CREATE TABLE IF NOT EXISTS skill_asset (
   sha256     TEXT NOT NULL,
   owner      TEXT NOT NULL DEFAULT current_user,
   PRIMARY KEY (skill_name, path)
+);
+
+CREATE TABLE IF NOT EXISTS skill_phrase (
+  skill_name TEXT NOT NULL REFERENCES skill_registry(name) ON DELETE CASCADE,
+  phrase     TEXT NOT NULL,
+  embedding  vector(1024) NOT NULL,
+  owner      TEXT NOT NULL DEFAULT current_user,
+  PRIMARY KEY (skill_name, phrase)
 );
 ";
 
@@ -5432,6 +5923,28 @@ fn cmd_skill_publish(dir: &str, visibility: &str) -> Result<()> {
     println!("published {name}");
     println!("  knowledge : {} files, {} KB (sha {})", knowledge.len(), payload.len() / 1024, &sha[..12]);
     println!("  assets    : {} uploaded, {} unchanged (of {})", sent, skipped, assets.len());
+    Ok(())
+}
+
+#[cfg(feature = "pg-backend")]
+fn cmd_skill_phrases(name: &str, phrases: &[String]) -> Result<()> {
+    let http = http_client()?;
+    let embs: Vec<Vec<f32>> = phrases.iter().map(|p| embed_text(&http, p)).collect::<Result<_>>()?;
+    let mut pg = pg_connect()?;
+    pg.batch_execute(SKILL_REGISTRY_DDL)?;
+    if pg.query_opt("SELECT 1 FROM skill_registry WHERE name = $1", &[&name])?.is_none() {
+        return Err(anyhow!("{name} is not published yet (run: crs skill-publish <dir>)"));
+    }
+    let mut tx = pg.transaction()?;
+    tx.execute("DELETE FROM skill_phrase WHERE skill_name = $1", &[&name])?;
+    for (phrase, emb) in phrases.iter().zip(&embs) {
+        let sql = format!(
+            "INSERT INTO skill_phrase (skill_name, phrase, embedding) VALUES ($1, $2, '{}'::vector) \
+             ON CONFLICT DO NOTHING", vec_literal(emb));
+        tx.execute(&sql, &[&name, phrase])?;
+    }
+    tx.commit()?;
+    println!("{name}: {} phrases", phrases.len());
     Ok(())
 }
 
@@ -5783,21 +6296,44 @@ fn cmd_skill_suggest(min_count: usize, min_days: usize, radius: f64, covered: f6
     Ok(())
 }
 
+/// How close a skill must be to the question before osearch names it. Was 0.62,
+/// which named the only published skill on nearly every query. Measured 2026-12-31
+/// with bge-m3, three skills and their phrases: at 0.36, 9 of 16 new questions find
+/// their skill, and 5 of 480 real user messages get a hint. A miss is cheap — the
+/// skill is still in the agent's own list — a wrong hint is read on every prompt.
+#[cfg(feature = "pg-backend")]
+const SKILL_HINT_MAX_DIST: f64 = 0.36;
+
+#[cfg(feature = "pg-backend")]
+fn skill_is_close(dist: f64) -> bool {
+    dist < SKILL_HINT_MAX_DIST
+}
+
 /// osearch's skill leg: nearest published SOPs for the query. Returned as
 /// (name, description, distance) — printed as a pointer, never auto-executed.
+/// A skill is as close as its closest phrase: one vector for a long description
+/// averages all its topics and ends up near none of them.
 #[cfg(feature = "pg-backend")]
 fn skill_leg(client: &mut postgres::Client, emb: &[f32], limit: usize)
     -> Vec<(String, String, f64)>
 {
     let lit = vec_literal(emb);
-    let sql = format!(
+    let by_phrase = format!(
+        "SELECT r.name, r.description, \
+                LEAST(r.description_embedding <=> '{lit}'::vector, \
+                      (SELECT min(p.embedding <=> '{lit}'::vector) FROM skill_phrase p \
+                       WHERE p.skill_name = r.name)) AS dist \
+         FROM skill_registry r WHERE r.description_embedding IS NOT NULL \
+         ORDER BY dist LIMIT $1");
+    // A database that has no skill_phrase yet still answers from the descriptions.
+    let by_description = format!(
         "SELECT name, description, description_embedding <=> '{lit}'::vector AS dist \
          FROM skill_registry WHERE description_embedding IS NOT NULL \
-         ORDER BY description_embedding <=> '{lit}'::vector LIMIT $1");
-    match client.query(&sql, &[&(limit as i64)]) {
-        Ok(rows) => rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect(),
-        Err(_) => Vec::new(),   // table not created yet — absence is not an error
-    }
+         ORDER BY dist LIMIT $1");
+    client.query(&by_phrase, &[&(limit as i64)])
+        .or_else(|_| client.query(&by_description, &[&(limit as i64)]))
+        .map(|rows| rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect())
+        .unwrap_or_default()   // table not created yet — absence is not an error
 }
 
 // ─────────────────────────── osearch-eval (Phase 0 baseline) ───────────────────────────
@@ -5839,8 +6375,6 @@ fn cmd_osearch_eval(queryset_path: &str, k: usize, variant: &str) -> Result<()> 
         .map_err(|e| anyhow!("read {}: {}", queryset_path, e))?;
     let queries: Vec<EvalQuery> = serde_json::from_str(&raw)
         .map_err(|e| anyhow!("parse {}: {}", queryset_path, e))?;
-    let mut pg = pg_connect()?;
-    let http = http_client()?;
 
     // (category, precision, recall, mrr) accumulators
     use std::collections::BTreeMap;
@@ -5854,10 +6388,10 @@ fn cmd_osearch_eval(queryset_path: &str, k: usize, variant: &str) -> Result<()> 
         // Reconnect per query — a single long-lived connection over WAN drops mid-eval,
         // silently emptying every subsequent GT/search (pg_fts Err → unwrap_or_default).
         // A fresh connection per query is robust (eval is not perf-critical).
-        pg = match pg_connect() { Ok(c) => c, Err(e) => { eprintln!("  [reconnect err: {}]", e); continue; } };
+        let mut pg = match pg_connect() { Ok(c) => c, Err(e) => { eprintln!("  [reconnect err: {}]", e); continue; } };
         // GT: lexical oracle for the entity, filtered by project (via pg_fts) + date.
         if !q.gt_sessions.is_empty() {
-            let res = osearch_ranked(&mut pg, &http, &q.nl, None, k, false, None, None);
+            let res = osearch_ranked(&mut pg, &QueryVec::new(&q.nl), None, k, false, None, None);
             let is_hit = |r: &PgRow| q.gt_sessions.iter().any(|g| r.session_id.starts_with(g.as_str()));
             let first = res.ranked.iter().position(|(r, _)| is_hit(r));
             // One right conversation in the top k is the whole answer: recall = success@k.
@@ -5890,9 +6424,9 @@ fn cmd_osearch_eval(queryset_path: &str, k: usize, variant: &str) -> Result<()> 
         let res = if variant == "osearch-selfquery" {
             let (cq, s, u, p) = extract_filters(&q.nl);
             let qtext = if cq.trim().is_empty() { q.nl.clone() } else { cq };
-            osearch_ranked(&mut pg, &http, &qtext, p.as_deref(), k, false, s, u)
+            osearch_ranked(&mut pg, &QueryVec::new(&qtext), p.as_deref(), k, false, s, u)
         } else {
-            osearch_ranked(&mut pg, &http, &q.nl, None, k, false, None, None)
+            osearch_ranked(&mut pg, &QueryVec::new(&q.nl), None, k, false, None, None)
         };
         let topk: Vec<i64> = res.ranked.iter().filter_map(|(r, _)| r.id).collect();
         let hits = topk.iter().filter(|id| gt.contains(id)).count();
@@ -5963,6 +6497,7 @@ CREATE TABLE IF NOT EXISTS msg_episode (
       coalesce(fix,'') || ' ' || coalesce(lesson,''))) STORED,
   created TIMESTAMPTZ DEFAULT now()
 );
+ALTER TABLE msg_episode ADD COLUMN IF NOT EXISTS dead_ends JSONB NOT NULL DEFAULT '[]';
 CREATE INDEX IF NOT EXISTS msg_episode_session ON msg_episode(session_id);
 CREATE INDEX IF NOT EXISTS msg_episode_tsv ON msg_episode USING gin(summary_tsv);
 CREATE INDEX IF NOT EXISTS msg_episode_hnsw ON msg_episode USING hnsw(summary_embedding vector_cosine_ops);
@@ -5980,21 +6515,82 @@ ALTER TABLE episode_state FORCE ROW LEVEL SECURITY;
 ";
 
 #[cfg(feature = "pg-backend")]
-const EPISODE_VER: i32 = 1;
+const EPISODE_VER: i32 = 2;
 
 #[cfg(feature = "pg-backend")]
-const EPISODE_PROMPT: &str = r#"你會讀到一段 Claude Code 對話的逐字稿(只有使用者的話和 AI 的說明,工具輸出已拿掉)。每則前面有 [日期 時間 角色 #序號]。
+const EPISODE_PROMPT: &str = r#"你會讀到一段 Claude Code 對話的逐字稿(使用者的話、AI 的說明,以及 AI 下的〔指令〕與它的簡短〔結果〕)。每則前面有 [日期 時間 角色 #序號]。
 
 任務:抽出這段對話裡的「事件」。一個事件 = 一段「出了事 → 查出真正原因 → 修好(或決定不修)」,或一個定下來的做法/決定,而且換個人接手也學得到東西。
 
 要:踩到的坑、被推翻的誤判、看起來成功其實沒做到、設計取捨與理由、還沒解決的事。
 不要:純進度回報、閒聊、純操作步驟、沒有原因的現象。寧缺勿濫,0 條也正常。同一件事講好幾次只算一條,以最後的結論為準。
 
+另外抽「試過沒用的做法」(dead_ends):真的執行過、而且後面的結果或使用者的話證明行不通的做法。
+- 只考慮過、評估過、沒有真的執行的,不要寫。
+- 指令沒有報錯不等於有效:要有後續驗證或使用者認可,才算有效的 fix。
+- 打錯字、引號寫錯這種馬上改好的小失誤不要寫。
+- 因為當時的條件才失敗(沒權限、版本舊、主機關機)要在 when 註明。
+- 帳密失效也算。逐字稿裡的密碼已換成〔密碼A〕〔密碼B〕這種代號。每一組不能再用的都各寫一條:「不對」是一條,「對但已過期」或「已被換掉」是另一條。instead 寫現在有效的那一組的代號,例如「〔密碼F〕」;代號照抄,不要自己改寫。不要多做解釋。
+- seq 填看得出失敗的那一則的序號。沒有就給空陣列,不要硬湊。
+
 安全:絕對不可寫出任何密碼、token、金鑰、PSK 的值,一律寫「密碼由 MIS 保管」。
 
 不要使用任何工具,直接輸出。只輸出 JSON Lines(一行一個 JSON 物件,不要 markdown、不要其他文字):
-{"kind":"incident|procedure|decision|pending","topic":"<系統或領域,2~8 字>","title":"<15 字內>","seq_from":<開始的序號>,"seq_to":<結束的序號>,"symptom":"<看到什麼>","root_cause":"<真正原因;沒有就空字串>","fix":"<怎麼修;沒修寫 未修 + 原因>","outcome":"<最後結果:修好了沒、怎麼驗證的>","lesson":"<一句換個專案也適用的教訓>","identifiers":["IP、主機、PR 編號、錯誤訊息等,最多 8 個"],"evidence":"<原文照抄 30~150 字,可用 ... 省略中間;密碼改成 ***>"}
+{"kind":"incident|procedure|decision|pending","topic":"<系統或領域,2~8 字>","title":"<15 字內>","seq_from":<開始的序號>,"seq_to":<結束的序號>,"symptom":"<看到什麼>","root_cause":"<真正原因;沒有就空字串>","fix":"<怎麼修;沒修寫 未修 + 原因>","outcome":"<最後結果:修好了沒、怎麼驗證的>","lesson":"<一句換個專案也適用的教訓>","dead_ends":[{"tried":"<試了什麼>","why":"<為什麼不行>","instead":"<改用什麼;不知道就空字串>","when":"<當時的條件;沒有就空字串>","seq":<序號>}],"identifiers":["IP、主機、PR 編號、錯誤訊息等,最多 8 個"],"evidence":"<原文照抄 30~150 字,可用 ... 省略中間;密碼改成 ***>"}
 全部用繁體中文,指令與專有名詞照原樣。"#;
+
+/// Something that was really tried and did not work. `date` (YYYY-MM-DD) is ours, from the row
+/// `seq` points at: a failure is only evidence about the day it happened.
+#[cfg(feature = "pg-backend")]
+#[derive(Debug, Clone, serde::Serialize, Deserialize, Default)]
+struct DeadEnd {
+    #[serde(default)] tried: String,
+    #[serde(default)] why: String,
+    #[serde(default)] instead: String,
+    #[serde(default)] when: String,
+    #[serde(default)] seq: Option<i64>,
+    #[serde(default)] date: String,
+}
+
+/// Older than this, a dead end is shown as worth trying again.
+#[cfg(feature = "pg-backend")]
+const DEAD_END_FRESH_DAYS: i64 = 90;
+
+/// Keep what the transcript can back: the failure must point at a row that was in it,
+/// and must have happened — the model was seen once listing an option it only weighed.
+#[cfg(feature = "pg-backend")]
+fn supported_dead_ends(found: Vec<DeadEnd>, dates: &std::collections::HashMap<i64, chrono::NaiveDate>) -> Vec<DeadEnd> {
+    const NOT_TRIED: [&str; 6] = ["未執行", "沒有執行", "沒執行", "僅評估", "只評估", "僅考慮"];
+    found.into_iter()
+        .filter(|d| !d.tried.trim().is_empty() && !d.why.trim().is_empty())
+        .filter(|d| !d.tried.starts_with("考慮") && !NOT_TRIED.iter().any(|w| d.why.contains(w) || d.tried.contains(w)))
+        .filter_map(|mut d| { d.date = dates.get(&d.seq?)?.to_string(); Some(d) })
+        .collect()
+}
+
+/// The dead ends of one episode as shown on its card, newest first.
+#[cfg(feature = "pg-backend")]
+fn dead_end_card(all: &[DeadEnd], today: chrono::NaiveDate) -> String {
+    let mut list: Vec<&DeadEnd> = all.iter().collect();
+    list.sort_by(|a, b| b.date.cmp(&a.date));
+    let clip = |t: &str, n: usize| -> String { t.chars().take(n).collect() };
+    list.iter().take(3).map(|d| {
+        let old = d.date.parse::<chrono::NaiveDate>().is_ok_and(|x| (today - x).num_days() > DEAD_END_FRESH_DAYS);
+        let head = if old { "⏳ 以前沒用,可能已改變" } else { "❌ 別試" };
+        let cond = if d.when.trim().is_empty() { String::new() } else { format!(",{}", clip(&d.when, 30)) };
+        let instead = if d.instead.trim().is_empty() { String::new() } else { format!(" ✅ 改用:{}", clip(&d.instead, 60)) };
+        format!("{head}({}{cond}):{} — {}{instead}", d.date, clip(&d.tried, 60), clip(&d.why, 50))
+    }).collect::<Vec<_>>().join(" ")
+}
+
+/// The command that prints the password(s) a card tells the reader to use instead.
+#[cfg(feature = "pg-backend")]
+fn password_command(card: &str, session_id: &str) -> String {
+    let re = regex::Regex::new(r"✅ 改用:[^❌⏳]*?〔密碼在 #(\d+)〕").expect("static regex");
+    let mut seqs: Vec<&str> = re.captures_iter(card).filter_map(|c| c.get(1)).map(|m| m.as_str()).collect();
+    seqs.dedup();
+    if seqs.is_empty() { String::new() } else { format!(" 🔑 crs at {session_id} {}", seqs.join(" ")) }
+}
 
 /// One extracted episode, as the model returned it.
 #[cfg(feature = "pg-backend")]
@@ -6010,6 +6606,7 @@ struct EpisodeOut {
     #[serde(default)] fix: String,
     #[serde(default)] outcome: String,
     #[serde(default)] lesson: String,
+    #[serde(default)] dead_ends: Vec<DeadEnd>,
     #[serde(default)] identifiers: Vec<String>,
     #[serde(default)] evidence: String,
 }
@@ -6037,20 +6634,115 @@ fn verify_evidence(evidence: &str, source_norm: &str) -> &'static str {
     if found == pieces.len() { "exact" } else if found > 0 { "partial" } else { "missing" }
 }
 
+/// Every whole word that contains a known secret. A stored literal is often the core of
+/// a longer password (prefix, `!` at the end); masking only the core shows the rest.
+fn words_with_secret(text: &str, known: &[String]) -> Vec<String> {
+    let part = |c: char| c.is_ascii_graphic() && !"'\"`,:;()<>[]{}|/\\=".contains(c);
+    let mut out: Vec<String> = Vec::new();
+    for k in known.iter().filter(|k| k.len() >= 6) {
+        for (at, _) in text.match_indices(k.as_str()) {
+            let start = text[..at].char_indices().rev().take_while(|(_, c)| part(*c)).last().map_or(at, |(i, _)| i);
+            let end = at + k.len();
+            let stop = text[end..].char_indices().find(|(_, c)| !part(*c)).map_or(text.len(), |(i, _)| end + i);
+            let word = text[start..stop].trim_matches('*').trim_end_matches('.');
+            let word = if word.contains(k.as_str()) { word } else { k.as_str() };
+            if !out.iter().any(|w| w == word) { out.push(word.to_string()); }
+        }
+    }
+    out.sort_by_key(|w| std::cmp::Reverse(w.len()));
+    out
+}
+
+/// Gives each password in a transcript its own name, so the model can tell the dead one
+/// from the live one without seeing either.
+#[cfg(feature = "pg-backend")]
+struct SecretNames<'a> { known: &'a [String], names: Vec<SecretName> }
+
+/// `seq`/`len` = the shortest row that states the secret: the quickest one to read back.
+#[cfg(feature = "pg-backend")]
+struct SecretName { secret: String, label: String, seq: i32, len: usize }
+
+#[cfg(feature = "pg-backend")]
+impl<'a> SecretNames<'a> {
+    fn new(known: &'a [String]) -> Self { Self { known, names: Vec::new() } }
+
+    fn add(&mut self, secret: &str) {
+        if secret.len() < 4 || self.names.iter().any(|x| x.secret == secret) { return; }
+        let n = self.names.len();
+        let id = match u8::try_from(n) { Ok(i) if i < 26 => char::from(b'A' + i).to_string(), _ => n.to_string() };
+        self.names.push(SecretName { secret: secret.to_string(), label: format!("〔密碼{id}〕"), seq: 0, len: usize::MAX });
+    }
+
+    fn learn(&mut self, seq: i32, text: &str) {
+        for w in words_with_secret(text, self.known) { self.add(&w); }
+        let pats = [
+            r#"sshpass\s+-p\s*['"]?([^\s'"$〔]{4,})"#,
+            r#"(?i)(?:password|passwd|pwd|密碼|psk|secret|token|pass)["'*]*\s*[:=：]\s*["'`*]*([^\s,，、。;)）\]」"'`$〔<*{(|]{6,})"#,
+            r"[\w.+-]+@[\w-]+\.[\w.-]+\s*(?:/|換成?|改成?|密碼)\s*([!-~]{8,})",
+        ];
+        for p in pats {
+            let re = regex::Regex::new(p).expect("static regex");
+            for c in re.captures_iter(text) {
+                // `secret: String` is code. Naming that word would rewrite it everywhere.
+                if c[1].chars().any(|x| x.is_ascii_digit() || "!@#$%^&".contains(x)) { self.add(&c[1]); }
+            }
+        }
+        for x in &mut self.names {
+            if text.len() < x.len && text.contains(x.secret.as_str()) { x.seq = seq; x.len = text.len(); }
+        }
+    }
+
+    /// A label means nothing outside this transcript, so what is stored is the address of
+    /// the row that has the password. Done here, not by the model, which can misquote it.
+    fn to_address(&self, text: &str) -> String {
+        self.names.iter().fold(text.to_string(), |t, x| t.replace(x.label.as_str(), &format!("〔密碼在 #{}〕", x.seq)))
+    }
+
+    /// Call after `learn` has seen the whole text, or an early mention stays readable.
+    fn apply(&self, text: &str) -> String {
+        let mut names: Vec<&SecretName> = self.names.iter().filter(|x| x.secret.len() >= 6).collect();
+        names.sort_by_key(|x| std::cmp::Reverse(x.secret.len()));
+        names.iter().fold(text.to_string(), |t, x| t.replace(x.secret.as_str(), &x.label))
+    }
+}
+
+/// One stored row as the extractor reads it. Commands and results are cut to what shows
+/// whether they worked; whole outputs would be most of the transcript.
+#[cfg(feature = "pg-backend")]
+fn episode_line(content: &str) -> Option<String> {
+    let clip = |t: &str, n: usize| -> String { t.chars().take(n).collect() };
+    if let Some(rest) = content.strip_prefix("[TOOL_USE ") {
+        let (tool, input) = rest.split_once("] input=")?;
+        if !(["Bash", "Edit", "Write", "WebFetch"].contains(&tool) || tool.starts_with("mcp")) { return None; }
+        let v: Value = serde_json::from_str(input).unwrap_or(Value::Null);
+        let get = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("");
+        let what = [get("command"), get("file_path"), input].into_iter().find(|t| !t.is_empty()).unwrap_or("");
+        return Some(format!("〔指令 {tool}〕{}|{}", get("description"), clip(what, 320)));
+    }
+    if let Some(rest) = content.strip_prefix("[TOOL_RESULT]") {
+        let body = rest.trim();
+        let n = body.chars().count();
+        if n == 0 { return None; }
+        let short = if n <= 520 { body.to_string() } else {
+            format!("{} … {}", clip(body, 200), body.chars().skip(n - 300).collect::<String>())
+        };
+        return Some(format!("〔結果〕{short}"));
+    }
+    Some(clip(content, 2500))
+}
+
 /// Mask secrets before anything is written. `known` = literal secrets this machine
 /// knows (CRS_PG_PASSWORD plus lines of ~/.config/crs/secret-literals.txt). Patterns
 /// catch common token shapes. Returns (masked text, whether anything was masked).
 fn redact_secrets(text: &str, known: &[String]) -> (String, bool) {
     let mut out = text.to_string();
     let mut hit = false;
-    for k in known {
-        if k.len() >= 6 && out.contains(k.as_str()) { out = out.replace(k.as_str(), "***"); hit = true; }
-    }
+    for w in words_with_secret(text, known) { out = out.replace(&w, "***"); hit = true; }
     let pats = [
         r"ghp_[A-Za-z0-9]{20,}", r"github_pat_[A-Za-z0-9_]{20,}", r"sk-[A-Za-z0-9_-]{20,}",
         r"xox[abpr]-[A-Za-z0-9-]{10,}", r"AKIA[0-9A-Z]{16}", r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
         r"\b[A-Fa-f0-9]{32,}\b",
-        r"(?i)((?:password|passwd|pwd|密碼|psk|secret|token)\s*[:=：]\s*)[^\s,，。)）\]」]{4,}",
+        r"(?i)((?:password|passwd|pwd|密碼|psk|secret|token)\s*[:=：]\s*)[^\s,，。)）\]」〔]{4,}",
     ];
     for p in pats {
         let re = regex::Regex::new(p).expect("static regex");
@@ -6149,6 +6841,26 @@ fn cmd_episode_init() -> Result<()> {
     Ok(())
 }
 
+/// Print stored rows by address: the way back from a card to what was really said.
+#[cfg(feature = "pg-backend")]
+fn cmd_at(session: &str, seqs: &[i32]) -> Result<()> {
+    let mut pg = pg_connect()?;
+    let rows = if seqs.is_empty() {
+        let id: i64 = session.parse().context("give a row id, or a session id and row numbers")?;
+        pg.query("SELECT seq, ts, role, content FROM msg WHERE id = $1", &[&id])?
+    } else {
+        pg.query("SELECT seq, ts, role, content FROM msg WHERE session_id = $1 AND seq = ANY($2) ORDER BY seq",
+                 &[&session, &seqs])?
+    };
+    if rows.is_empty() { bail!("no such row: {session} {seqs:?}"); }
+    for r in &rows {
+        let ts: Option<chrono::DateTime<Utc>> = r.get(1);
+        println!("#{} {} {}\n{}\n", r.get::<_, i32>(0), ts.map(|t| t.to_rfc3339()).unwrap_or_default(),
+                 r.get::<_, String>(2), r.get::<_, String>(3));
+    }
+    Ok(())
+}
+
 /// Find quiet sessions with new content, extract episodes with Claude, verify,
 /// redact, embed, store. Resumable per session via episode_state.seq_done.
 #[cfg(feature = "pg-backend")]
@@ -6160,7 +6872,6 @@ fn cmd_episode_missing(max_sessions: usize, days: i64, idle_hours: i64, only_ses
     let max_out: u64 = std::env::var("CRS_EPISODE_MAX_OUTPUT").ok().and_then(|s| s.parse().ok()).unwrap_or(200_000);
     let timeout_s: u64 = std::env::var("CRS_EPISODE_TIMEOUT").ok().and_then(|s| s.parse().ok()).unwrap_or(900);
     const CHUNK_CHARS: usize = 250_000;
-    const PER_MSG: usize = 2500;
     let known = episode_known_secrets();
     let http = http_client()?;
     let mut pg = pg_connect()?;
@@ -6187,13 +6898,12 @@ fn cmd_episode_missing(max_sessions: usize, days: i64, idle_hours: i64, only_ses
     };
     println!("episode-missing: {} session(s) to process (model={model}, max_output={max_out})", sessions.len());
 
-    let (mut total_out, mut total_eps, mut total_redacted) = (0u64, 0usize, 0usize);
+    let (mut total_out, mut total_eps, mut total_redacted, mut total_dead) = (0u64, 0usize, 0usize, 0usize);
     let mut verified_count: std::collections::BTreeMap<&str, usize> = Default::default();
     'sessions: for (sid, project, seq_done) in sessions {
         let rows = pg.query(
             "SELECT seq, ts, role, content FROM msg
              WHERE session_id = $1 AND seq > $2 AND role IN ('user','assistant')
-               AND content NOT LIKE '[TOOL_%'
                AND content !~ '^(Another Claude session sent a message|<task-notification|\\[Request interrupted|This session is being continued|<local-command|<command-name)'
              ORDER BY seq", &[&sid, &seq_done])?;
         let max_seq: i32 = pg.query_one("SELECT coalesce(max(seq), $2) FROM msg WHERE session_id=$1", &[&sid, &seq_done])?.get(0);
@@ -6209,13 +6919,19 @@ fn cmd_episode_missing(max_sessions: usize, days: i64, idle_hours: i64, only_ses
         let mut chunks: Vec<(String, i32)> = Vec::new();
         let mut cur = String::new();
         let mut cur_last = seq_done;
+        let mut names = SecretNames::new(&known);
+        let mut dates: std::collections::HashMap<i64, chrono::NaiveDate> = Default::default();
         for r in &rows {
             let seq: i32 = r.get(0);
             let ts: Option<chrono::DateTime<Utc>> = r.get(1);
             let role: String = r.get(2);
             let content: String = r.get(3);
-            let when = ts.map(|t| t.with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap()).format("%m-%d %H:%M").to_string()).unwrap_or_default();
-            let body: String = content.chars().take(PER_MSG).collect();
+            let local = ts.map(|t| t.with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap()));
+            let when = local.map(|t| t.format("%m-%d %H:%M").to_string()).unwrap_or_default();
+            // Learn from the full text: a cut can end in the middle of a password.
+            names.learn(seq, &content);
+            let Some(body) = episode_line(&names.apply(&content)) else { continue };
+            if let Some(t) = local { dates.insert(i64::from(seq), t.date_naive()); }
             let line = format!("[{when} {role} #{seq}] {body}\n\n");
             if cur.len() + line.len() > CHUNK_CHARS && !cur.is_empty() {
                 chunks.push((std::mem::take(&mut cur), cur_last));
@@ -6224,6 +6940,8 @@ fn cmd_episode_missing(max_sessions: usize, days: i64, idle_hours: i64, only_ses
             cur_last = seq;
         }
         if !cur.is_empty() { chunks.push((cur, cur_last)); }
+        // Again over the finished text: a password first recognised late was in clear before.
+        for (text, _) in &mut chunks { *text = names.apply(text); }
 
         for (i, (chunk, last_seq)) in chunks.iter().enumerate() {
             if total_out >= max_out {
@@ -6246,11 +6964,20 @@ fn cmd_episode_missing(max_sessions: usize, days: i64, idle_hours: i64, only_ses
                 let v = verify_evidence(&ep.evidence, &source_norm);
                 let mut fields = [ep.title, ep.symptom, ep.root_cause, ep.fix, ep.outcome, ep.lesson, ep.evidence, ep.topic];
                 let mut red = false;
-                for f in fields.iter_mut() { let (m, h) = redact_secrets(&pg_text(f), &known); *f = m; red |= h; }
-                let ids: Vec<String> = ep.identifiers.iter().map(|x| redact_secrets(&pg_text(x), &known).0).take(8).collect();
+                for f in fields.iter_mut() { let (m, h) = redact_secrets(&names.to_address(&pg_text(f)), &known); *f = m; red |= h; }
+                let ids: Vec<String> = ep.identifiers.iter().map(|x| redact_secrets(&names.to_address(&pg_text(x)), &known).0).take(8).collect();
+                let mut dead = supported_dead_ends(ep.dead_ends, &dates);
+                for d in &mut dead {
+                    for f in [&mut d.tried, &mut d.why, &mut d.instead, &mut d.when] {
+                        let (m, h) = redact_secrets(&names.to_address(&pg_text(f)), &known); *f = m; red |= h;
+                    }
+                }
                 if red { total_redacted += 1; }
+                total_dead += dead.len();
+                let tried = dead.iter().map(|d| d.tried.as_str()).collect::<Vec<_>>().join("\n");
+                let dead_json = serde_json::to_string(&dead)?;
                 let [title, symptom, root_cause, fix, outcome, lesson, evidence, topic] = fields;
-                let emb_text = format!("{title}\n{symptom}\n{root_cause}\n{fix}\n{lesson}");
+                let emb_text = format!("{title}\n{symptom}\n{root_cause}\n{fix}\n{lesson}\n{tried}");
                 let emb = embed_text(&http, &emb_text.chars().take(4000).collect::<String>()).ok().map(|e| vec_literal(&e));
                 let (sf, st) = (ep.seq_from.map(|x| x as i32), ep.seq_to.map(|x| x as i32));
                 let ts_range = pg.query_opt(
@@ -6261,10 +6988,10 @@ fn cmd_episode_missing(max_sessions: usize, days: i64, idle_hours: i64, only_ses
                 let emb_sql = emb.map(|l| format!("'{l}'::vector")).unwrap_or_else(|| "NULL".into());
                 pg.execute(&format!(
                     "INSERT INTO msg_episode(session_id, project, seq_from, seq_to, ts_from, ts_to, kind, topic, title,
-                        symptom, root_cause, fix, outcome, lesson, identifiers, evidence, verified, model, ver, summary_embedding)
-                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,{emb_sql})"),
+                        symptom, root_cause, fix, outcome, lesson, identifiers, evidence, verified, model, ver, dead_ends, summary_embedding)
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20::text::jsonb,{emb_sql})"),
                     &[&sid, &project, &sf, &st, &tf, &tt, &ep.kind, &topic, &title, &symptom, &root_cause, &fix,
-                      &outcome, &lesson, &ids, &evidence, &v, &model, &EPISODE_VER])?;
+                      &outcome, &lesson, &ids, &evidence, &v, &model, &EPISODE_VER, &dead_json])?;
                 *verified_count.entry(v).or_default() += 1;
                 stored += 1;
             }
@@ -6278,7 +7005,7 @@ fn cmd_episode_missing(max_sessions: usize, days: i64, idle_hours: i64, only_ses
                      &sid[..sid.len().min(8)], i + 1, chunks.len(), stored, out_tok);
         }
     }
-    println!("done. {total_eps} episode(s) stored, verified={verified_count:?}, redacted={total_redacted}, output_tokens={total_out}");
+    println!("done. {total_eps} episode(s) stored, {total_dead} dead end(s), verified={verified_count:?}, redacted={total_redacted}, output_tokens={total_out}");
     Ok(())
 }
 
@@ -6286,10 +7013,9 @@ fn cmd_episode_missing(max_sessions: usize, days: i64, idle_hours: i64, only_ses
 /// message where the episode starts so RRF can fuse it with the other legs by msg id.
 /// The row's content is replaced by an episode card — that is what the reader sees.
 #[cfg(feature = "pg-backend")]
-fn pg_episode_leg(client: &mut postgres::Client, http: &reqwest::blocking::Client, query: &str,
+fn pg_episode_leg(client: &mut postgres::Client, emb: &[f32], query: &str,
                   project: Option<&str>, limit: usize) -> Result<Vec<PgRow>> {
-    let emb = embed_pg_query(http, query)?;
-    let lit = vec_literal(&emb);
+    let lit = vec_literal(emb);
     let proj_like: Option<String> = project.map(|p| format!("%{}%", p));
     let sql = format!(
         "WITH k AS (
@@ -6301,17 +7027,27 @@ fn pg_episode_leg(client: &mut postgres::Client, http: &reqwest::blocking::Clien
          u AS (SELECT id, min(dist) AS dist FROM (SELECT * FROM k UNION ALL SELECT * FROM f) x GROUP BY id)
          SELECT m.id, m.ts, m.project, m.session_id, m.role, m.tool_name,
                 '🧭 [事件] ' || e.title || ' — 真因:' || coalesce(nullif(e.root_cause,''),'?') ||
-                ' / 修法:' || coalesce(nullif(e.fix,''),'?') || ' / 結局:' || coalesce(nullif(e.outcome,''),'?') ||
-                ' / 教訓:' || coalesce(e.lesson,'') AS card, u.dist
+                ' / 修法:' || coalesce(nullif(e.fix,''),'?') AS card, u.dist,
+                ' / 結局:' || coalesce(nullif(e.outcome,''),'?') || ' / 教訓:' || coalesce(e.lesson,''),
+                e.dead_ends::text
          FROM u JOIN msg_episode e ON e.id = u.id
          JOIN LATERAL (SELECT * FROM msg mm WHERE mm.session_id = e.session_id
                          AND mm.seq >= coalesce(e.seq_from, 0) ORDER BY mm.seq LIMIT 1) m ON true
          WHERE ($1::text IS NULL OR e.project LIKE $1)
          ORDER BY u.dist LIMIT $2");
     let rows = client.query(&sql, &[&proj_like, &(limit as i64), &query])?;
-    Ok(rows.iter().map(|r| PgRow {
-        id: r.get(0), ts: r.get(1), project: r.get(2), session_id: r.get(3),
-        role: r.get(4), tool_name: r.get(5), content: r.get(6), score: r.get(7),
+    let today = Utc::now().date_naive();
+    Ok(rows.iter().map(|r| {
+        let (card, rest): (String, String) = (r.get(6), r.get(8));
+        let dead: Vec<DeadEnd> = serde_json::from_str(r.get(9)).unwrap_or_default();
+        // Before the ending: the reader sees only the first part of a row.
+        let dead = if dead.is_empty() { String::new() } else { format!(" / {}", dead_end_card(&dead, today)) };
+        let session_id: String = r.get(3);
+        let key = password_command(&dead, &session_id);
+        PgRow {
+            id: r.get(0), ts: r.get(1), project: r.get(2), session_id,
+            role: r.get(4), tool_name: r.get(5), content: format!("{card}{dead}{key}{rest}"), score: r.get(7),
+        }
     }).collect())
 }
 
@@ -6356,6 +7092,104 @@ mod episode_tests {
     }
 
     #[test]
+    fn the_whole_password_is_masked_not_its_core() {
+        let known = vec!["Core12345".to_string()];
+        let (t, _) = redact_secrets("改成 XyCore12345!,再用 **PreCore12345** 登入;Core12345。", &known);
+        assert_eq!(t, "改成 ***,再用 ******* 登入;***。");
+        assert!(!t.contains("Xy") && !t.contains("Pre") && !t.contains('!'), "{t}");
+    }
+
+    #[cfg(feature = "pg-backend")]
+    #[test]
+    fn each_password_gets_its_own_name_even_before_it_is_recognised() {
+        let known = vec!["Core12345".to_string()];
+        let text = "先試 zz-Hidden99 登入\na@b.com / OldCore12345x\na@b.com 換 zz-Hidden99\npassword: other-one1";
+        let mut n = SecretNames::new(&known);
+        n.learn(1, text);
+        n.learn(2, "struct Login { secret: String, token: std::string::String }");
+        let t = n.apply(text);
+        assert!(!t.contains("Core12345") && !t.contains("Hidden99") && !t.contains("Old") && !t.contains("other-one1"), "{t}");
+        let names: std::collections::HashSet<_> = n.names.iter().map(|x| x.label.clone()).collect();
+        assert_eq!(names.len(), 3, "{t}");
+    }
+
+    #[cfg(feature = "pg-backend")]
+    #[test]
+    fn excerpt_shows_the_part_that_answers() {
+        let filler = "先看一下目前的狀況,再決定下一步怎麼做。".repeat(60);
+        let doc = format!("今天的進度\n{filler}\n這台電腦的網卡號碼 MAC 是 aa:bb:cc:dd:ee:ff,已經鎖住。\n{filler}");
+        let (t, cut) = best_excerpt(&doc, "那台電腦的網卡號碼 MAC 是多少", 200);
+        assert!(cut && t.contains("aa:bb:cc:dd:ee:ff") && t.starts_with("今天的進度"), "{t}");
+        assert!(t.chars().count() < 260, "{}", t.chars().count());
+        // Named at the top, value further down: both are shown.
+        let two = format!("訊息通知用的 Chrome 埠號 9334\n{filler}\n坑:Host 標頭要帶 port 否則連不上\n{filler}");
+        let t = best_excerpt(&two, "訊息通知用的 Chrome port", 200).0;
+        assert!(t.contains("9334") && t.contains("要帶 port"), "{t}");
+        // Nothing in common: the opening, as before. Short text: all of it, unmarked.
+        assert!(best_excerpt(&doc, "zzqq", 200).0.starts_with("今天的進度 先看"));
+        assert_eq!(best_excerpt("短短\n一句", "一句", 200), ("短短 一句".to_string(), false));
+        // Characters whose lower case is longer must not shift positions.
+        let odd = format!("{}{}密碼在這裡{}", "İ".repeat(300), "x ".repeat(100), "y ".repeat(300));
+        assert!(best_excerpt(&odd, "密碼", 200).0.contains("密碼在這裡"));
+        assert!(!best_excerpt("", "密碼", 200).1);
+    }
+
+    #[cfg(feature = "pg-backend")]
+    #[test]
+    fn a_card_carries_the_command_that_finds_the_password() {
+        let known = vec!["Core12345".to_string()];
+        let mut n = SecretNames::new(&known);
+        n.learn(10, &format!("{} OldCore12345 不對", "很長的輸出 ".repeat(50)));
+        n.learn(20, "a@b.com 換 NewCore12345!");
+        n.learn(30, &format!("{} NewCore12345! 登入成功", "很長的輸出 ".repeat(50)));
+        let label = n.names.iter().find(|x| x.secret == "NewCore12345!").unwrap().label.clone();
+        let instead = n.to_address(&label);
+        assert_eq!(instead, "〔密碼在 #20〕", "the short row that states it, not the long output");
+        let d = DeadEnd { tried: "用〔密碼在 #10〕登入".into(), why: "已過期".into(), instead, date: "2026-12-30".into(), ..Default::default() };
+        let card = dead_end_card(&[d], chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap());
+        assert_eq!(password_command(&card, "abc-1"), " 🔑 crs at abc-1 20", "{card}");
+        assert_eq!(password_command("❌ 別試(2026-12-30):找 msi — 沒有 ✅ 改用:msixbundle", "abc-1"), "");
+    }
+
+    #[cfg(feature = "pg-backend")]
+    #[test]
+    fn only_things_that_were_really_tried_are_kept() {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+        let dates = std::collections::HashMap::from([(7, day)]);
+        let d = |tried: &str, why: &str, seq| DeadEnd { tried: tried.into(), why: why.into(), seq, ..Default::default() };
+        let kept = supported_dead_ends(vec![
+            d("用 301 轉址", "POST 變成 GET", Some(7)),
+            d("考慮用安全模式清毒", "可能連不上", Some(7)),
+            d("用安全模式清毒", "僅評估未執行", Some(7)),
+            d("編造的", "沒有這一則", Some(99)),
+            d("沒有序號", "不知道哪裡", None),
+        ], &dates);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].date, "2026-12-30");
+    }
+
+    #[cfg(feature = "pg-backend")]
+    #[test]
+    fn an_old_failure_is_shown_as_worth_another_try() {
+        let de = |date: &str| DeadEnd { tried: "找 msi".into(), why: "沒有".into(), instead: "msixbundle".into(), date: date.into(), ..Default::default() };
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        assert!(dead_end_card(&[de("2026-12-30")], today).starts_with("❌ 別試(2026-12-30):找 msi — 沒有 ✅ 改用:msixbundle"));
+        assert!(dead_end_card(&[de("2026-06-01")], today).starts_with("⏳ 以前沒用,可能已改變(2026-06-01)"));
+        assert!(dead_end_card(&[de("2026-06-01"), de("2026-12-30")], today).starts_with("❌"), "newest first");
+    }
+
+    #[cfg(feature = "pg-backend")]
+    #[test]
+    fn commands_and_results_reach_the_extractor_short() {
+        let cmd = format!(r#"[TOOL_USE Bash] input={{"command":"{}","description":"查"}}"#, "x".repeat(5000));
+        let t = episode_line(&cmd).unwrap();
+        assert!(t.starts_with("〔指令 Bash〕查|xxx") && t.chars().count() < 400);
+        let t = episode_line(&format!("[TOOL_RESULT] \n{}Exit code 1", "y".repeat(5000))).unwrap();
+        assert!(t.ends_with("Exit code 1") && t.chars().count() < 600);
+        assert!(episode_line("[TOOL_USE Read] input={}").is_none());
+    }
+
+    #[test]
     fn harmless_text_is_untouched() {
         let s = "密碼由 MIS 保管;內網 DNS 回應 4 ms;PR #749 已合";
         let (t, h) = redact_secrets(s, &["abc".to_string()]);
@@ -6391,7 +7225,7 @@ fn main() -> Result<()> {
             let r = cmd_build(no_embed, no_refresh, workers, project_prefix.clone());
             #[cfg(feature = "pg-backend")]
             if r.is_ok() {
-                if let Err(e) = cmd_importance_backfill(0, project_prefix) {
+                if let Err(e) = cmd_importance_backfill(0, project_prefix, false) {
                     eprintln!("(importance warning: {})", e);
                 }
             }
@@ -6409,9 +7243,12 @@ fn main() -> Result<()> {
         Cmd::EmbedText { text } => cmd_embed_text(&text),
         #[cfg(feature = "pg-backend")]
         Cmd::DistillInit => cmd_distill_init(),
-        Cmd::ImportanceBackfill { limit, project_prefix } => cmd_importance_backfill(limit, project_prefix),
+        Cmd::ImportanceBackfill { limit, project_prefix } => cmd_importance_backfill(limit, project_prefix, true),
         Cmd::SkillInit => cmd_skill_init(),
         Cmd::SkillPublish { dir, visibility } => cmd_skill_publish(&dir, &visibility),
+        Cmd::At { session, seqs } => cmd_at(&session, &seqs),
+        #[cfg(feature = "pg-backend")]
+        Cmd::SkillPhrases { name, phrases } => cmd_skill_phrases(&name, &phrases),
         Cmd::SkillSync { name } => cmd_skill_sync(name),
         Cmd::SkillGet { name, asset } => cmd_skill_get(&name, &asset),
         Cmd::SkillList => cmd_skill_list(),
@@ -6515,5 +7352,128 @@ mod prompt_context_tests {
             row("assistant", "結論"),
         ], "q", 5);
         assert_eq!(contents(&out), vec!["結論", "[TOOL_USE Bash] fg api"]);
+    }
+}
+
+#[cfg(all(test, feature = "pg-backend"))]
+mod search_query_tests {
+    use super::*;
+
+    fn at(s: &str) -> chrono::DateTime<chrono::FixedOffset> { chrono::DateTime::parse_from_rfc3339(s).unwrap() }
+    fn range(q: &str, now: &str) -> (Option<String>, Option<String>) {
+        let (_, s, u, _) = extract_filters_at(q, at(now));
+        let f = |d: Option<chrono::DateTime<Utc>>| d.map(|d| d.format("%Y-%m-%dT%H:%M:%S").to_string());
+        (f(s), f(u))
+    }
+
+    #[test]
+    fn plain_words_keep_the_plain_path() {
+        for q in ["ACME 印表機", "\"10.0.0.34\"", "order or receipt", "and so on"] {
+            assert!(parse_fts_bool(q).is_none(), "{q}");
+        }
+    }
+
+    #[test]
+    fn operators_become_tsquery_operators() {
+        let b = parse_fts_bool("my_share AND (guest OR \"net use\")").unwrap();
+        assert_eq!(b.leaves, ["my_share", "guest", "net use"]);
+        assert_eq!(b.template.replace("plainto_tsquery('@CFG@', ($1::text[])", "L("), "(L([1]) && (L([2]) || L([3])))");
+        let b = parse_fts_bool("a b OR c").unwrap();
+        assert_eq!(b.template.matches("&&").count(), 1);
+        assert!(parse_fts_bool("ACME NOT Mac").unwrap().has_not);
+    }
+
+    #[test]
+    fn broken_or_exclude_only_queries_fall_back() {
+        for q in ["NOT x", "a OR", "OR a", "(a OR b", "a OR b)", "a OR NOT b", "()  AND a"] {
+            assert!(parse_fts_bool(q).is_none(), "{q}");
+        }
+    }
+
+    #[test]
+    fn user_text_never_reaches_the_sql() {
+        let b = parse_fts_bool("x'); DROP TABLE msg;-- OR y").unwrap_or(FtsBool { leaves: vec![], template: String::new(), has_not: false });
+        assert!(!b.template.contains("DROP"));
+    }
+
+    #[test]
+    fn a_long_command_is_stored_whole() {
+        let long = "x".repeat(50_000);
+        let rec = serde_json::json!({"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "name": "Write", "input": {"content": format!("{long}END")}}]}});
+        let (_, tool, text) = flatten_content(&rec);
+        assert_eq!(tool.as_deref(), Some("Write"));
+        assert!(text.len() > 50_000 && text.contains("xEND"));
+    }
+
+    #[cfg(feature = "pg-backend")]
+    #[test]
+    fn only_a_close_skill_is_suggested() {
+        assert!(skill_is_close(0.292)); // "make the 1.3.15 release documents"
+        assert!(!skill_is_close(0.558)); // "can Redis sit in front of PG?"
+        assert!(!skill_is_close(0.615)); // "a PC caught malware"
+    }
+
+    #[test]
+    fn a_question_is_embedded_once_for_all_legs() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let (q, calls) = (QueryVec::new("x"), AtomicUsize::new(0));
+        std::thread::scope(|s| for _ in 0..4 { s.spawn(|| {
+            let v = q.vec_with(|_| { calls.fetch_add(1, SeqCst); std::thread::sleep(std::time::Duration::from_millis(50)); Ok(vec![1.0]) });
+            assert_eq!(v, Some(&[1.0f32][..]));
+        }); });
+        assert_eq!(calls.load(SeqCst), 1);
+        assert_eq!(QueryVec::new("x").vec_with(|_| bail!("down")), None);
+    }
+
+    #[test]
+    fn a_vector_survives_the_socket_and_a_wrong_one_is_ignored() {
+        let v: Vec<f32> = (0..PG_VEC_DIM).map(|i| (i as f32).sin() / 30.0).collect();
+        let line = serde_json::json!({"emb": Some(&v[..])}).to_string();
+        let back: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(vec_from_json(back.get("emb")), Some(v));
+        assert_eq!(vec_from_json(Some(&serde_json::json!([1.0, 2.0]))), None);
+        assert_eq!(vec_from_json(Some(&serde_json::Value::Null)), None);
+        assert_eq!(vec_from_json(None), None);
+    }
+
+    #[test]
+    fn only_deduplicated_indexes_add_the_copies_condition() {
+        assert_eq!(copies_clause("msg_emb_dedup_idx"), " AND emb_dup IS NOT TRUE");
+        assert_eq!(copies_clause("msg_distilled_dedup_idx"), " AND d.emb_dup IS NOT TRUE");
+        assert_eq!(copies_clause("msg_emb_idx"), "");
+    }
+
+    #[test]
+    fn small_index_is_used_only_where_it_exists() {
+        assert_eq!(nearest_sql(true, "embedding", "[1]"), "(embedding::halfvec(1024)) <=> '[1]'::halfvec(1024)");
+        assert_eq!(nearest_sql(false, "d.x", "[1]"), "d.x <=> '[1]'::vector");
+    }
+
+    #[test]
+    fn a_lexeme_cannot_break_out_of_its_quotes() {
+        assert_eq!(tsquery_literal("10.0.0.22"), "'10.0.0.22'");
+        assert_eq!(tsquery_literal(r"a' | b\"), r"'a'' | b\\'");
+    }
+
+    #[test]
+    fn yesterday_is_the_local_yesterday() {
+        assert_eq!(range("昨天 印表機", "2026-12-31T10:00:00+08:00"),
+            (Some("2026-12-29T16:00:00".into()), Some("2026-12-30T15:59:59".into())));
+        // 07:00 in Taipei is still the previous day in UTC.
+        assert_eq!(range("今天 印表機", "2026-12-31T07:00:00+08:00"), (Some("2026-12-30T16:00:00".into()), None));
+    }
+
+    #[test]
+    fn a_month_ahead_of_now_is_last_years() {
+        assert_eq!(range("12月 路由器", "2027-01-01T09:00:00+08:00").0, Some("2026-11-30T16:00:00".into()));
+        assert_eq!(range("上個月 路由器", "2027-01-01T09:00:00+08:00").0, Some("2026-11-30T16:00:00".into()));
+        assert_eq!(range("5月 印表機", "2026-12-31T09:00:00+08:00").0, Some("2026-04-30T16:00:00".into()));
+    }
+
+    #[test]
+    fn may_the_verb_is_not_a_month() {
+        assert_eq!(range("why may this fail", "2026-12-31T09:00:00+08:00"), (None, None));
+        assert!(range("what failed in may", "2026-12-31T09:00:00+08:00").0.is_some());
     }
 }
