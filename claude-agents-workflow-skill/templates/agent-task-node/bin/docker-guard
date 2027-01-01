@@ -3,7 +3,7 @@
 
 擋三件不小心會發生的事:
   1. 同時跑兩份考試 —— 測試環境(service-test 那份 compose)的編譯與考試、容器裡的編譯工具,一次只准一份。
-     換容器名、專案名、只跑一部分,都算一份。
+     換容器名、專案名、只跑一部分,都算一份。架構掃描(arch-qube scan)也算一份。
   2. 清場清到別輪的東西 —— 開的東西自動貼上流程編號;停、刪只准動有自己編號的。
      沒有編號的(考題自己開的、以前留下的)不刪,說出名字就好。
   3. 整批清掉(prune)。
@@ -41,7 +41,23 @@ HEAVY = re.compile(r"(?:^|[\s/;&|(\"'=])(?:cargo\s+(?!--version|metadata|tree|fm
                    r"|go\s+(?:build|test|vet)|npm\s+(?:test|run|ci|install)|service-test\.sh|exam\.mjs|pytest)")
 # 容器裡真的在跑的:換了容器名、放到背景、包進自己寫的腳本,都看得到。
 RUNNING = re.compile(r"(?:^|[\s/])(?:cargo|rustc|cargo-llvm-cov|cargo-clippy|clippy-driver|collect2|ld|ld\.lld|cc1|cc1plus|mvn|gradle)(?:\s|$)"
-                     r"|org\.codehaus\.plexus\.classworlds|service-test\.sh|exam\.mjs")
+                     r"|org\.codehaus\.plexus\.classworlds|service-test\.sh|exam\.mjs|arch-qube\s+scan(?:\s|$)")
+
+
+def heavy_run(image, command):
+    """這個映像跑這個指令,算不算一份考試。"""
+    return bool(HEAVY.search(command)) or ("arch-qube" in image and "scan" in command.split())
+
+
+def heavy_start(targets):
+    """先 create、後 start 的:start 那一行看不出要跑什麼,去問容器。"""
+    for t in targets:
+        r = subprocess.run([REAL, "container", "inspect", t], capture_output=True, text=True, timeout=60)
+        if r.returncode == 0:
+            c = json.loads(r.stdout)[0]["Config"]
+            if heavy_run(c.get("Image") or "", " ".join((c.get("Entrypoint") or []) + (c.get("Cmd") or []))):
+                return True
+    return False
 
 
 class No(Exception):
@@ -140,10 +156,10 @@ def take_turn():
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         f.seek(0)
-        raise No("已經有一份考試在跑(%s)。隔離 docker 的記憶體只夠一份。先看那一份的結果,不要再開。" % (f.read(200).strip() or "不知道是誰"))
+        raise No("已經有一份考試或架構掃描在跑(%s)。隔離 docker 的記憶體只夠一份。先看那一份的結果,不要再開。" % (f.read(200).strip() or "不知道是誰"))
     busy = busy_containers()
     if busy:
-        raise No("容器 %s 裡還在編譯或考試。隔離 docker 的記憶體只夠一份。等它做完,或先停掉你自己開的那一個。" % "、".join(busy))
+        raise No("容器 %s 裡還在編譯、考試或掃描。隔離 docker 的記憶體只夠一份。等它做完,或先停掉你自己開的那一個。" % "、".join(busy))
     f.truncate(0)
     f.write(" ".join(sys.argv[1:])[:160]); f.flush()
     return f
@@ -244,9 +260,10 @@ def main(argv):
     if verb == "prune":
         raise No("prune 會清掉別輪的東西。請用名字刪自己開的。")
     if kind in {"container", "volume", "network"} and verb in TOUCH:
-        only_mine(kind, names(tail, {"-t", "--time", "--signal", "-s", "--timeout"} if verb in {"stop", "kill", "restart"} else
-                              RUN_VALUE if verb == "update" else ())[:1 if verb == "rename" else None])
-        go(argv)
+        targets = names(tail, {"-t", "--time", "--signal", "-s", "--timeout"} if verb in {"stop", "kill", "restart"} else
+                        {"--detach-keys"} if verb == "start" else RUN_VALUE if verb == "update" else ())[:1 if verb == "rename" else None]
+        only_mine(kind, targets)
+        go(argv, take_turn() if verb in {"start", "restart"} and heavy_start(targets) else None)
     if verb in {"rmi"} or (kind == "image" and verb in {"rm", "remove"}):
         raise No("映像不刪:別輪還要用,而且分不出是誰的")
     if kind in {"volume", "network"} and verb == "create":
@@ -256,7 +273,8 @@ def main(argv):
         go(argv)
     if kind == "container" and verb in {"run", "create"}:
         piid = me()
-        heavy = bool(HEAVY.search(" ".join(split(tail, RUN_VALUE)[1][1:])))
+        what = split(tail, RUN_VALUE)[1]
+        heavy = heavy_run(what[0] if what else "", " ".join(what[1:]))
         go(front + head + ["--label", "%s=%s" % (LABEL, piid)] + tail, take_turn() if heavy else None)
     if kind == "container" and verb == "exec":
         me()
