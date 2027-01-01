@@ -216,6 +216,67 @@ def 考試時照樣可以開資料庫(w):
     return w.do(*c, "up", "-d", "db").returncode == 0 and refused(w.do(*c, "up", "-d"), n)
 
 
+def scanner(w):
+    """一份假的架構掃描映像:和真的一樣,`arch-qube` 是進入點,`scan` 是參數。"""
+    tag = w.name("arch-qube")
+    with open(os.path.join(w.dir, "Dockerfile.scan"), "w") as f:
+        f.write("FROM %s\nRUN printf '#!/bin/sh\\nsleep 15\\n' > /usr/local/bin/arch-qube && chmod +x /usr/local/bin/arch-qube\nENTRYPOINT [\"arch-qube\"]\n" % IMAGE)
+    real("build", "-q", "-t", tag, "-f", os.path.join(w.dir, "Dockerfile.scan"), w.dir)
+    return tag
+
+
+def examining(w):
+    """正在考試的容器,放在背景。"""
+    n = w.sleeper(A)
+    real("exec", n, "sh", "-c", "printf '#!/bin/sh\\nsleep 60\\n' > /usr/local/bin/cargo; chmod +x /usr/local/bin/cargo")
+    real("exec", "-d", n, "cargo", "test")
+    return n
+
+
+@case
+def 考試在跑時不可以掃描(w):
+    tag, n = scanner(w), examining(w)
+    return refused(w.do("create", "--name", w.name("s"), "-v", "/src", tag, "scan", "/src"), n) \
+        and refused(w.do("run", "--rm", tag, "scan", "/src"), n)
+
+
+@case
+def 先建好的掃描也不可以在考試時開(w):
+    tag, s = scanner(w), w.name("s")
+    if w.do("create", "--name", s, tag, "scan", "/src").returncode: return False
+    n = examining(w)
+    return refused(w.do("start", "-a", s), n) and real("inspect", "-f", "{{.State.Running}}", s) == "false"
+
+
+@case
+def 掃描在跑時不可以考試(w):
+    tag, s = scanner(w), w.name("s")
+    if w.do("create", "--name", s, tag, "scan", "/src").returncode: return False
+    first = w.start("start", "-a", s)
+    try:
+        if not until(lambda: real("inspect", "-f", "{{.State.Running}}", s) == "true"): return False
+        c, _ = w.exam(0)
+        return refused(w.do(*c, "run", "--rm", "test"), "已經有一份考試")
+    finally:
+        first.kill(); first.wait()
+
+
+@case
+def 背景的掃描也算一份(w):
+    tag, s = scanner(w), w.name("s")
+    if w.do("run", "-d", "--name", s, tag, "scan", "/src").returncode: return False
+    c, _ = w.exam(0)
+    return refused(w.do(*c, "run", "--rm", "test"), s)
+
+
+@case
+def 掃完就可以考試(w):
+    tag, s = scanner(w), w.name("s")
+    done = [w.do("create", "--name", s, tag, "scan", "/src").returncode, w.do("start", "-a", s).returncode]
+    c, _ = w.exam(0)
+    return done == [0, 0] and w.do(*c, "run", "--rm", "test").returncode == 0
+
+
 @case
 def 沒有流程編號只能看(w):
     n = w.sleeper(A); c, _ = w.exam()
@@ -261,6 +322,10 @@ BAD = [
     ("只認檔名", "    for s in (config.get(\"services\") or {}).values():", "    if 'service-test' not in ' '.join(sys.argv): return False\n    for s in (config.get(\"services\") or {}).values():", "同時第二份考試被拒"),
     ("不看容器裡在跑什麼", "    busy = busy_containers()", "    busy = []", "背景還在編譯也算一份"),
     ("exec 不算考試", 'go(argv, take_turn() if HEAVY.search(" ".join(tail)) else None)', "go(argv)", "在容器裡直接考也算一份"),
+    ("掃描不算考試", '("arch-qube" in image and "scan" in command.split())', "False", "考試在跑時不可以掃描"),
+    ("start 不問要跑什麼", 'take_turn() if verb in {"start", "restart"} and heavy_start(targets) else None', "None", "先建好的掃描也不可以在考試時開"),
+    ("掃描沒有佔位子", 'take_turn() if verb in {"start", "restart"} and heavy_start(targets) else None', "None", "掃描在跑時不可以考試"),
+    ("看不到背景的掃描", r"|arch-qube\s+scan(?:\s|$)", "", "背景的掃描也算一份"),
     ("開資料庫也要排隊", "bool(built & asked or not asked)", "True", "考試時照樣可以開資料庫"),
     ("沒有編號也放行", '        raise No("讀不到流程編號(ARCANA_PIID),不能開、停、刪任何東西")', '        return "unknown-0000"', "沒有流程編號只能看"),
     ("自己壞掉就放行", "    except Exception as e:                       # noqa: BLE001 —— 自己壞掉時寧可不放行\n", "    except Exception as e:\n        go(sys.argv[1:])\n", "自己壞掉時不放行但看得到"),

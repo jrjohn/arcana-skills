@@ -4103,7 +4103,26 @@ def _crs_for_ai():
     return p
 
 
+# 寫程式關最後留給收尾的時間。2026-12-28、12-30 兩輪都是考試跑到一半被切斷,連交接都沒寫。
+WRAP_UP_SECONDS = 600
+
+
+def _deadline_note(wall, now=None):
+    """告訴 AI 幾點會被切斷。在開工那一刻才算:重做一次的時限是重新起算的。"""
+    now = time.time() if now is None else now
+    at = lambda t: time.strftime("%H:%M", time.localtime(t))
+    if wall <= WRAP_UP_SECONDS * 2:
+        return "\n\n## 時限\n**%s 會被直接切斷**(用 `date` 看現在幾點)。切斷時沒交出來的都不算。\n" % at(now + wall)
+    return ("\n\n## 時限\n**%s 會被直接切斷**(用 `date` 看現在幾點)。切斷時沒交出來的都不算。\n"
+            "- **%s 以後不要再開新的完整考試、架構掃描或整份重編。** 已經在跑的可以等它跑完。\n"
+            "- 開一份完整考試以前,先看剩下的時間夠不夠它跑完。\n"
+            "- 最後這 10 分鐘用來收尾:停掉自己開的容器,寫交接。沒考完就照實寫哪些沒考,`testsPass` 寫 false,不可以說考過了。\n"
+            % (at(now + wall), at(now + wall - WRAP_UP_SECONDS)))
+
+
 def _invoke_claude_once(prompt, schema, payload, wall, cwd=None):
+    if payload.get("tell_deadline"):
+        prompt += _deadline_note(wall)
     if not WALL_ON:
         return _invoke_claude_in(prompt, schema, payload, wall, cwd, None)
     # 3A-1:以 claude-agent、白名單環境跑;牆沒立起來就不開工(說原因,不靜靜退回 root)。
@@ -7201,7 +7220,7 @@ def implement_flow(payload):
             + (("\n\n## 這個產品怎麼測(以這一段為準)\n這不是 AI-BPM,沒有 `dashboard/`,不要跑 npm。交付前跑:\n"
                 "%s\n要全過、覆蓋率要達標。這些檔由平台固定用主線版本,不要改:%s。\n"
                 "架構規則寫在 repo 的 AGENTS.md。\n"
-                "**一次只跑一份考試**(不管整份或一部分、哪個服務):隔離 docker 的記憶體只夠一份,同時兩份會兩份都跑不完。\n"
+                "**一次只跑一份考試**(不管整份或一部分、哪個服務):隔離 docker 的記憶體只夠一份,同時兩份會兩份都跑不完。架構掃描也算一份。\n"
                 "清場只刪自己這一輪開的,專案名與容器名都用 `%s` 開頭;別輪的、沒有編號的不要動。這兩條 `docker` 指令會幫你擋。\n")
                % ("\n".join("`docker compose -p %s -f %s run --build --rm %s`" % (_impl_project(payload), u["compose"], u["service"])
                             for u in _svc["units"]), "、".join(_svc["protected"]), _impl_project(payload)) if _svc else "")
@@ -7261,6 +7280,7 @@ def implement_flow(payload):
         cp = dict(payload)
         cp["skip_permissions"] = True     # bounded: throwaway clone in a sandbox
         cp["add_dirs"] = [workdir]
+        cp["tell_deadline"] = True
         result = _invoke_claude(full_prompt, schema, cp,
                                 int(payload.get("wall") or 3300), cwd=workdir)  # 55min: finish in ONE attempt (avoid ×3 retry)
         summary = result.get("summary") if isinstance(result, dict) else str(result)
