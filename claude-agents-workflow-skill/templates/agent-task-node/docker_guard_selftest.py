@@ -15,6 +15,12 @@ IMAGE = "alpine:3"
 if os.environ.get("GUARD_SELFTEST_DOCKER") != "1":
     print("notRun:沒有設 GUARD_SELFTEST_DOCKER=1,什麼都沒有考"); sys.exit(2)
 
+# 只在空的 docker 上考:已經有別人的容器,就是主堆疊、或有一輪正在跑。查不到也不考。
+seen = subprocess.run([REAL or "docker", "ps", "--format", "{{.Names}}"], capture_output=True, text=True, timeout=60)
+if seen.returncode or seen.stdout.split():
+    print("拒絕:這台 docker 不是空的(%s)。守門員的考題只在隔離、沒有人在用的 docker 上跑。先看 DOCKER_HOST 指到哪裡。"
+          % ("查不到:" + seen.stderr.strip()[-120:] if seen.returncode else "有 %d 個容器在跑" % len(seen.stdout.split()))); sys.exit(3)
+
 RUN = uuid.uuid4().hex[:8]
 A, B = "aaaaaaaa-" + RUN, "bbbbbbbb-" + RUN          # 兩輪流程
 W = tempfile.mkdtemp(prefix="guard-")
