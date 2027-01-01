@@ -1,0 +1,1 @@
+{"name":"narrated-explainer","private":true,"type":"commonjs","dependencies":{"esbuild":"^0.28.2","puppeteer-core":"^26.3.0"}}

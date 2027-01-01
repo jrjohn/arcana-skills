@@ -1,0 +1,11 @@
+// 上線前掃敏感字：node tools/scan.js 檔案…　有找到、或沒有名單，都算不過（沒檢查≠沒問題）
+// 名單一行一個：~/.config/narrated-explainer/block-words.txt（人名、工號、主機名、密碼…）；有密碼清單 ~/.config/crs/secret-literals.txt 也一起用
+const fs = require('fs'), os = require('os'), path = require('path'), H = os.homedir(), LIST = [H + '/.config/narrated-explainer/block-words.txt', H + '/.config/crs/secret-literals.txt'];
+const RX = { 內部IP: /\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b/g, 電子郵件: /[\w.+-]+@[\w-]+\.[a-z]{2,}/gi, 電腦路徑: /\/Users\/\w+|C:\\Users\\\w+/g, 密碼: /(?:密碼|password|passwd|token)\s*[:：=]\s*['"]?[^\s'"，。<]{6,}/gi };
+// 示範用的假位址要在 config.json 的 scanAllow 寫明，才放行
+const scan = (s, words, allow = []) => { for (const a of allow) s = s.split(a).join('（示範）'); s = s.replace(/data:[\w/+.-]+;base64,[A-Za-z0-9+/=]+/g, ''); s += '\n' + s.replace(/<[^>]{0,300}>/g, ''); for (const a of allow) s = s.split(a).join('（示範）'); const o = []; for (const [n, r] of Object.entries(RX)) { const m = s.match(r); if (m) o.push(`${n} ${m.length} 處`); } words.forEach((w, i) => { const c = s.split(w).length - 1; if (c) o.push(`名單第 ${i + 1} 個字 ${c} 處`); }); return o; };
+if (process.argv.includes('--selftest')) { const t = scan('a 192.168.1.5 b@c.com 王小明', ['王小明']), c = scan('data:audio/mp4;base64,王 正常的字'.replace('王', 'QUJD'), ['ABC']); const d = scan('192.168.<b>1.5</b>', []), e = scan('192.168.<b>1.5</b>', [], ['192.168.1.5']); const ok = t.length === 3 && !c.length && d.length === 1 && !e.length; console.log(ok ? '✅ 自我測試' : '❌ 自我測試', t, c); process.exit(ok ? 0 : 1); }
+const files = process.argv.slice(2); if (!files.length) { console.error('請給檔案'); process.exit(2); }
+if (!fs.existsSync(LIST[0])) { console.error('❌ 沒有名單 ' + LIST[0] + '，等於沒檢查人名。先建好再跑'); process.exit(2); }
+const words = LIST.filter(f => fs.existsSync(f)).flatMap(f => fs.readFileSync(f, 'utf8').split('\n')).map(x => x.trim()).filter(x => x && !x.startsWith('#')); if (!words.length) { console.error('❌ 名單是空的'); process.exit(2); }
+const allow = JSON.parse(fs.readFileSync(path.join(__dirname, '../config.json'), 'utf8')).scanAllow || []; let bad = 0; for (const f of files) { const r = scan(fs.readFileSync(f, 'utf8'), words, allow); bad += r.length; console.log(r.length ? '❌' : '✅', path.basename(path.dirname(f)) + '/' + path.basename(f), r.join('、')); } process.exit(bad ? 1 : 0);

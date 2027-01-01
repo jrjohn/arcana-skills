@@ -121,3 +121,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: bash claude-session-archive-skill/scripts/archive-preflight.selftest.sh
+
+  narrated-explainer:
+    name: narrated-explainer-skill 的範本
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      # 錄音要 Apple 晶片，這裡不跑；其餘（組版、真的開 Chrome 播放和點按鈕）都跑
+      - run: pip install -q numpy && sudo apt-get install -qq -y ffmpeg >/dev/null
+      - run: CHROME=$(command -v google-chrome) bash narrated-explainer-skill/selftest.sh
