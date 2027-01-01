@@ -45,6 +45,7 @@ SKILLS=(
     "arcana-devops-skill"
     "arcana-ai-agent-flow-skill"
     "arch-qube-skill"
+    "narrated-explainer-skill"
     "medical-software-requirements-skill"
     # Pre-rename (un-prefixed) developer skills — removed too so a user who
     # uninstalls without ever re-installing doesn't leave orphans behind.
