@@ -5569,6 +5569,12 @@ fn cmd_osearch(query: &str, project: Option<&str>, limit: usize, no_img: bool, w
         println!("   {short}");
     }
 
+    // A failed lookup costs the extra lines, never the search.
+    let answers = if answers_on() {
+        answers_after(&mut pg, &asked_rows(&r.ranked)).unwrap_or_else(|e| { eprintln!("  (answers skipped: {e})"); Default::default() })
+    } else { Default::default() };
+    let on_top: Vec<i64> = r.ranked.iter().take(ANSWER_TOP).filter_map(|(row, _)| row.id).collect();
+
     for (row, tag) in &r.ranked {
         let prefix = if with_id {
             format!("id={} sid={} ", row.id.unwrap_or(-1), row.session_id.chars().take(8).collect::<String>())
@@ -5579,11 +5585,65 @@ fn cmd_osearch(query: &str, project: Option<&str>, limit: usize, no_img: bool, w
         } else {
             fmt_hit(row, text, if for_prompt { 200 } else { 300 })
         };
-        println!("{prefix}[{tag}] {line}");
+        print!("{prefix}[{tag}] {line}{}", if for_prompt { "" } else { "\n" });
+        // The same line for hooks, which keep only the first few lines of this output.
+        if let Some((id, said)) = row.id.and_then(|id| answers.get(&id)).filter(|(id, _)| !on_top.contains(id)) {
+            let (said, cut) = best_excerpt(said, text, 200);
+            let more = if cut { format!(" 〔全文 crs at {id}〕") } else { String::new() };
+            print!("    ↳ 後來的回答：{said}{more}{}", if for_prompt { "" } else { "\n" });
+        }
+        if for_prompt { println!(); }
     }
     eprintln!("\n# osearch(RRF): pin={} recall={} orient={} → {} fused, top {} shown",
         r.pin_n, r.recall_n, r.orient_n, r.fused_n, r.ranked.len());
     Ok(())
+}
+
+/// How many of the top rows get the answer that followed them.
+#[cfg(feature = "pg-backend")]
+const ANSWER_TOP: usize = 5;
+
+/// How a row stored with role "user" starts when no person wrote it.
+#[cfg(feature = "pg-backend")]
+const NOT_ASKED: [&str; 6] = ["🧭 [事件]", "[TOOL_RESULT]", "This session is being continued from",
+    "<system-reminder>", "<task-notification>", "[SYSTEM NOTIFICATION"];
+
+/// `CRS_NO_ANSWER=1` is the control arm.
+#[cfg(feature = "pg-backend")]
+fn answers_on() -> bool {
+    std::env::var("CRS_NO_ANSWER").map(|v| v != "1").unwrap_or(true)
+}
+
+/// The top rows where a person was asking. A question resembles the next question more
+/// than its own answer does, so search finds the question: on 2027-01-02 an exam of 42
+/// had the right conversation in the top five 40 times and the answer itself 29 times.
+/// Episode cards already carry their outcome. Tool results, notices from the harness and
+/// the summary that opens a continued session are stored with role "user" but nobody asked.
+#[cfg(feature = "pg-backend")]
+fn asked_rows(ranked: &[(PgRow, String)]) -> Vec<i64> {
+    ranked.iter().take(ANSWER_TOP).map(|(r, _)| r)
+        .filter(|r| r.role == "user" && !NOT_ASKED.iter().any(|p| r.content.trim_start().starts_with(p)))
+        .filter_map(|r| r.id).filter(|id| *id > 0).collect()
+}
+
+/// For each question, the last thing the assistant said before the person spoke again.
+/// The last, because the first is usually "let me look" and the conclusion comes at the end.
+/// Returns question id → (answer id, answer).
+#[cfg(feature = "pg-backend")]
+fn answers_after(pg: &mut postgres::Client, asked: &[i64]) -> Result<std::collections::HashMap<i64, (i64, String)>> {
+    if asked.is_empty() { return Ok(Default::default()); }
+    let rows = pg.query(
+        "SELECT h.id, a.id, a.content FROM msg h
+         LEFT JOIN LATERAL (SELECT n.seq FROM msg n WHERE n.session_id = h.session_id AND n.seq > h.seq
+                              AND n.role = 'user' AND left(n.content, 13) <> '[TOOL_RESULT]'
+                            ORDER BY n.seq LIMIT 1) nx ON true
+         JOIN LATERAL (SELECT m.id, m.content FROM msg m WHERE m.session_id = h.session_id AND m.seq > h.seq
+                         AND (nx.seq IS NULL OR m.seq < nx.seq)
+                         AND m.role = 'assistant' AND left(m.content, 9) <> '[TOOL_USE'
+                         AND left(m.content, 10) <> '[THINKING]'
+                       ORDER BY m.seq DESC LIMIT 1) a ON true
+         WHERE h.id = ANY($1)", &[&asked])?;
+    Ok(rows.iter().map(|r| (r.get(0), (r.get(1), r.get(2)))).collect())
 }
 
 /// Rows worth injecting into a prompt. Reported 2026-12-17 from a Windows user:
@@ -7453,6 +7513,32 @@ mod account_tag_tests {
         let keep = account_options_url("host=h options='-c x=1'".into(), Some("amy@example.com"), None);
         assert_eq!(keep, "host=h options='-c x=1'");
         assert_eq!(account_options_url("host=h".into(), None, None), "host=h");
+    }
+}
+
+#[cfg(all(test, feature = "pg-backend"))]
+mod answer_tests {
+    use super::*;
+
+    fn row(id: i64, role: &str, content: &str) -> (PgRow, String) {
+        (PgRow { id: Some(id), ts: None, project: "p".into(), session_id: "s".into(), role: role.into(),
+                 tool_name: None, content: content.into(), score: None }, String::new())
+    }
+
+    #[test]
+    fn only_a_person_asking_needs_the_answer() {
+        let got = asked_rows(&[row(1, "user", "印表機又壞了"), row(2, "assistant", "換墊片就好"),
+            row(3, "user", "[TOOL_RESULT] ok"), row(4, "user", "🧭 [事件] 印表機"), row(-5, "user", "圖片")]);
+        assert_eq!(got, vec![1]);
+        let got = asked_rows(&[row(6, "user", "This session is being continued from a previous conversation"),
+            row(7, "user", "<task-notification>done")]);
+        assert!(got.is_empty(), "{got:?}");
+    }
+
+    #[test]
+    fn rows_below_the_top_are_left_alone() {
+        let rows: Vec<_> = (1..=9).map(|i| row(i, "user", "問題")).collect();
+        assert_eq!(asked_rows(&rows), vec![1, 2, 3, 4, 5]);
     }
 }
 
