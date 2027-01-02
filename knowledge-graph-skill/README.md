@@ -5,7 +5,7 @@
 
 You've spent months working a domain through an AI CLI — your network, your cloud stack,
 a migration, a security posture. Every command, result, and decision is sitting in the
-session archive ([`claude-session-archive-skill`](../claude-session-archive-skill/)). This
+session archive (`claude-session-archive-skill` (private)). This
 skill mines that archive into a living map: entities, how they connect, and the structural
 risks that only show up once you see the whole picture.
 
@@ -113,7 +113,7 @@ credentials/hosts masked.
 
 ## See also
 
-- [`claude-session-archive-skill`](../claude-session-archive-skill/) — the `csearch`/`vsearch`
+- `claude-session-archive-skill` (private) — the `csearch`/`vsearch`
   query layer this builds on.
 - [`doc-indexer-skill`](../doc-indexer-skill/) — complementary knowledge-organization.
 

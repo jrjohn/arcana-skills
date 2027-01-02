@@ -58,7 +58,6 @@ $Skills = @(
     "app-requirements-skill"
     "app-uiux-designer.skill"
     "doc-indexer-skill"
-    "claude-session-archive-skill"
     "mis-management-skill"
     "luminous-skill"
     "daily-ci-agent-skill"
