@@ -19,7 +19,7 @@ Builds a **knowledge graph of a domain from the session archive** — the archiv
 (full conversation transcripts) is the ground truth; this skill systematically
 mines it into entities, relationships, and a rendered graph.
 
-> Requires [`claude-session-archive-skill`](../claude-session-archive-skill/) (the
+> Requires `claude-session-archive-skill` (private) (the
 > `csearch`/`vsearch`/`crs` query layer). Graph quality is proportional to how much
 > the domain has been worked on in CLI sessions — see Stage 0.
 

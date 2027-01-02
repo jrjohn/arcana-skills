@@ -115,13 +115,6 @@ jobs:
       - name: doc_trace_selftest.py
         run: python3 doc_trace_selftest.py
 
-  archive-preflight:
-    name: archive-preflight 的自檢
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: bash claude-session-archive-skill/scripts/archive-preflight.selftest.sh
-
   narrated-explainer:
     name: narrated-explainer-skill 的範本
     runs-on: ubuntu-latest
